@@ -1,0 +1,1892 @@
+// Gold (XAU/USD) 5m alert bot: Twelve Data -> Telegram. Runs 24/7 on Railway (Bun).
+// Variables to set on the service: TWELVEDATA_API_KEY, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+// v6: candles from your Exness account via MetaApi (falls back to Twelve Data); EMA50 trend label; FVG retest alerts
+// v7: tighter level test, one signal per candle (with-trend wins), 30-min cooldown, level breaks need a 1.0 pt close (no flip-flops),
+//     automatic levels (swings + every 10 pts), early 1m break alerts (EARLY_ALERTS=0 turns them off)
+// v8: double top / double bottom alerts (2nd-top rejection and neckline break), entry/SL/TP on every level-break alert, candle OHLC written to the log only
+// v8.1: the 30-min cooldown now remembers what was really sent (the old re-simulation could go silent when a setup kept repeating); one private notice when the
+//       early 1m alerts hit their daily cap (raise EARLY_MAX_PER_DAY to allow more). Signal logic unchanged.
+// v8.2: alert tracker. Every alert that has an entry/SL/TP is followed on later 5m candles until TP, SL or a timeout; one CSV row per result
+//       (Railway log lines "TRACK ..." + file alert_log.csv) and a private daily scorecard with the CSV attached. Alerts themselves are unchanged.
+//       Optional: TRACK_ALERTS=0 (off), TRACK_FILE (put it on a Railway volume, e.g. /data/alert_log.csv), TRACK_MAX_CANDLES=36 (3 h),
+//       TRACK_COST_PTS=0.3, TRACK_NOTIFY=1 (a private message for every result), TRACK_SUMMARY_UTC_HOUR=20 (00:00 Dubai)
+// v8.3: the 5-min "no signal" status message is laid out on separate lines (Close / Candle / no signal / nearest levels / ↓ / ↑)
+// v8.4: BUY / SELL setup alerts rewritten as a clean plain-English card (header, why, trade plan, trend note). Signals, levels, SL/TP and tracking unchanged.
+// v8.5: every BUY / SELL alert shows a plan score /10 (trend, reward:risk, reasons, own level, tight stop); the score is logged (CSV column "score") and the scorecard groups results by score.
+// v8.6: the numbers in BUY / SELL alerts are bold (Telegram HTML mode; falls back to plain text if Telegram rejects it).
+// v8.7: candle-close alerts for 1-hour, 4-hour and daily candles with Open / High / Low / Close (daily also shows the new day's opening price). HTF_ALERTS=0 turns them off, HTF_FRAMES="1h,4h,1d".
+// v8.8: level-break alerts (5m ⬆/⬇ and early ⚡ 1m) use the same clean card as BUY / SELL: what happened, trade idea, score, trend note, bold numbers. Score is logged for them too.
+// v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
+// v9.0: SMC / ICT / QML layer, additive only. Existing alerts, their logic and their text are unchanged.
+//       (a) 7 FLAGS on every alert, appended to the END of alert_log.csv (in_killzone, swept_liq, at_ob, in_fvg, zone, choch_recent, qml);
+//           an existing v8.2 CSV is migrated automatically (old rows keep blanks, backup alert_log.csv.v82.bak)
+//       (b) 3 NEW ALERT TYPES, tracked and scored like the others: A SWEEP_CHOCH, B QML_RETEST, C SILVER_BULLET
+//       (c) one tag line appended to each alert, e.g. "SWEEP+CHoCH | NY KZ | discount | OB"; the scorecard breaks results down by new type and by flag
+//       Env (all optional): SMC_ON=1 (master, 0 = exactly v8.2), SMC_FLAGS_ON=1, SMC_TYPES_ON=A,B,C, SMC_DETECTORS=struct,fvg,ob,liq,pd,qml,kz,
+//       SMC_SWING_N=3, SMC_FVG_MIN_ATR=0.3, SMC_EQ_TOL_ATR=0.1, SMC_KZ_LONDON=07:00-10:00, SMC_KZ_NY=12:00-15:00, SMC_ASIA=00:00-07:00,
+//       SMC_SB_WINDOWS=08:00-09:00,13:00-14:00, SMC_COOLDOWN_MIN=30, SMC_MIN_RR=1.5, SMC_SL_BUF_ATR=0.1, SMC_QML_ZONE_ATR=0.15, SMC_QML_MAX_AGE=120,
+//       SMC_RECENT_N=12, SMC_CHOCH_WINDOW=12, SMC_RETEST_WINDOW=24, SMC_SB_SWEEP_LOOK=12, SMC_FILL_CANDLES=6, SMC_PD_MID=0.05, SMC_KEEP=10,
+//       SMC_ATR_PERIOD=14, SMC_HIST=600 (candles fetched once at start), SMC_MAX_RISK (default = MAX_RISK)
+//       All times/windows are UTC (candles are UTC: Twelve Data timezone=UTC, MetaApi `time`). Any SMC error is logged and skipped, never stops the bot.
+// Optional (Exness feed): METAAPI_TOKEN, METAAPI_ACCOUNT_ID, METAAPI_REGION (default london), METAAPI_SYMBOL (default tries XAUUSDm then XAUUSD)
+// Optional: LEVELS="3647,3654.5,3660.3,3670,3676,3684,3704.5"  STATUS_EVERY=1 (0 = alerts only, 12 = hourly)
+
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+
+const SYMBOL = "XAU/USD";
+const INTERVAL = "5min";
+const CANDLE_MIN = 5;
+const DEFAULT_LEVELS = [3647.0, 3654.5, 3660.3, 3670.0, 3676.0, 3684.0, 3704.5];
+const ZONE_TOL = 1.5; // a pattern's wick must come within this many pts of a level (was 3.5)
+const SL_BUFFER = 1.5;
+const MAX_RISK = 12.0;
+const MIN_RR = 1.5;
+const LOOKBACK = 12;
+const MIN_RANGE = 2.5;
+const SWEEP_MIN = 0.5;
+const CLOSE_BACK_MIN = 1.0;
+const WICK_MIN = 0.35;
+const RETEST_LOOKBACK = 12; // a level break counts for a retest within this many candles
+const RETEST_TOL = 1.5; // retest candle must come within this many pts of the broken level
+const RETEST_DEPTH = 3.0; // ...and may pierce through it by at most this much
+const RETEST_CLOSE_MIN = 0.5; // ...and must close at least this far back on the breakout side
+const EMA_PERIOD = 50; // trend label on setups: with / against the 5m EMA (informational, does not block)
+const FVG_LOOKBACK = 24; // a fair value gap stays valid this many candles (2 h)
+const FVG_MIN = 2.0; // smallest gap (pts) worth trading
+const FVG_DEPTH = 1.0; // retest candle may pierce the far edge of the gap by at most this much
+const POLL_DELAY = 60; // seconds after candle close before fetching (feed needs time to finalize the candle)
+const LOCAL_UTC_OFFSET = 4; // Dubai, for times shown in alerts
+const BREAK_MIN = 1.0; // a close must be this far beyond a level to count as a break (stops flip-flop alerts)
+const BREAK_LOOK = 24; // candles looked back to find which side of a level price was last decisively on
+const COOLDOWN_N = 6; // same side + same level setup is not repeated within this many candles (30 min)
+const SAME_LEVEL = 2.0; // setups closer than this count as the same level for the cooldown
+const SWING_N = 8; // auto levels: swing high/low = extreme of 8 candles each side (40 min)
+const AUTO_RANGE = 30; // auto levels only within this many pts of price
+const AUTO_MERGE = 3.0; // skip an auto level this close to another level
+const ROUND_STEP = 10; // auto levels also at every multiple of 10
+const DT_N = 4; // double top/bottom: a swing = extreme of 4 candles each side
+const DT_LOOK = 96; // candles searched for the first top (8 h)
+const DT_MIN_GAP = 8; // the two tops are at least this many candles apart (40 min)
+const DT_TOL = 2.0; // the two tops may differ by at most this many pts
+const DT_DEPTH = 6.0; // pullback between the tops at least this deep
+const DT_BREAK_WINDOW = 30; // a neckline break counts within this many candles of the second top
+const DT_SL_FRAC = 0.5; // neckline-break stop sits this fraction of the pattern height above the neckline
+const BRK_SL = 2.0; // level-break plan: stop this many pts beyond the broken level
+const DT_REJECT_ON = Bun.env.DT_REJECT_ALERTS === "1"; // backtest: "2nd top rejected" lost ~0.2R/trade, so off by default
+const EARLY_ON = Bun.env.EARLY_ALERTS !== "0"; // 1-minute break alerts on your manual levels (MetaApi only)
+const EARLY_NEAR = Number(Bun.env.EARLY_NEAR ?? "6"); // only poll 1m candles while price is within this many pts of a manual level
+const EARLY_MAX_PER_DAY = Number(Bun.env.EARLY_MAX_PER_DAY ?? "600"); // cap on 1m requests per UTC day (cost guard)
+const EARLY_COOLDOWN_MIN = 15; // same early alert (level + direction) not repeated within this
+const TRACK_ON = Bun.env.TRACK_ALERTS !== "0"; // alert tracker (v8.2)
+const TRACK_MAX = Number(Bun.env.TRACK_MAX_CANDLES ?? "36"); // an alert still open after this many 5m candles is closed at the market ("TIMEOUT")
+const TRACK_COST = Number(Bun.env.TRACK_COST_PTS ?? "0.3"); // pts subtracted from each result (spread / slippage guess)
+const TRACK_NOTIFY = Bun.env.TRACK_NOTIFY === "1"; // 1 = a private message for every result (default: daily scorecard only)
+const TRACK_SUM_HOUR = Number(Bun.env.TRACK_SUMMARY_UTC_HOUR ?? "20"); // daily scorecard after this UTC hour (20 = 00:00 Dubai)
+const TRACK_FILE = Bun.env.TRACK_FILE ?? (existsSync("/data") ? "/data/alert_log.csv" : "alert_log.csv");
+const TRACK_STATE_FILE = TRACK_FILE + ".state.json";
+
+const API_KEY = Bun.env.TWELVEDATA_API_KEY ?? "";
+const TG_TOKEN = Bun.env.TELEGRAM_BOT_TOKEN ?? "";
+const TG_CHAT = Bun.env.TELEGRAM_CHAT_ID ?? "";
+const TG_SUMMARY = Bun.env.TELEGRAM_SUMMARY_CHAT_ID || Bun.env.TELEGRAM_CHAT_ID || ""; // daily scorecard + CSV go here (set it to your private chat id)
+const TG_GROUP = Bun.env.TELEGRAM_GROUP_ID ?? ""; // optional: a group that also gets trade alerts (not the 5-min status lines)
+const STATUS_EVERY = Number(Bun.env.STATUS_EVERY ?? "1");
+const MA_TOKEN = Bun.env.METAAPI_TOKEN ?? "";
+const MA_ACCOUNT = Bun.env.METAAPI_ACCOUNT_ID ?? "";
+const MA_REGION = Bun.env.METAAPI_REGION ?? "london";
+const MA_SYMBOLS = (Bun.env.METAAPI_SYMBOL ?? "XAUUSDm,XAUUSD").split(",").map((x) => x.trim()).filter(Boolean);
+
+type Candle = { t: number; o: number; h: number; l: number; c: number };
+
+const f1 = (x: number) => x.toFixed(1);
+const B = (x: string | number) => `<b>${x}</b>`; // bold (Telegram HTML mode)
+const stripTags = (s: string) => s.replace(/<\/?b>/g, "");
+// escape everything for Telegram HTML except our own <b> tags
+const toHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/&lt;(\/?)b&gt;/g, "<$1b>");
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function scrub(e: unknown): string {
+  let s = String((e as any)?.message ?? e);
+  for (const secret of [API_KEY, TG_TOKEN, MA_TOKEN]) if (secret) s = s.split(secret).join("***");
+  return s;
+}
+
+function loadLevels(): number[] {
+  const raw = Bun.env.LEVELS;
+  if (raw) {
+    const v = raw.split(/[,\s]+/).filter(Boolean).map(Number);
+    if (v.length && v.every(Number.isFinite)) return v.sort((a, b) => a - b);
+  }
+  return [...DEFAULT_LEVELS];
+}
+
+function local(t: number): string {
+  return new Date(t + LOCAL_UTC_OFFSET * 3600_000).toISOString().slice(11, 16);
+}
+
+async function fetchTwelve(n: number, interval = INTERVAL): Promise<Candle[]> {
+  const url =
+    `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(SYMBOL)}` +
+    `&interval=${interval}&outputsize=${n}&timezone=UTC&apikey=${API_KEY}`;
+  const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  const j: any = await r.json();
+  if (j.status === "error" || !j.values) throw new Error(j.message ?? "bad response from Twelve Data");
+  return [...j.values].reverse().map((v: any) => ({
+    t: Date.parse(v.datetime.replace(" ", "T") + "Z"),
+    o: +v.open, h: +v.high, l: +v.low, c: +v.close,
+  }));
+}
+
+let maSymbol = ""; // gold symbol that worked on the Exness account
+let maRetryAt = 0; // after a MetaApi failure, use Twelve Data until this time
+let source = "";
+
+async function fetchMetaApi(n: number, tf = "5m"): Promise<Candle[]> {
+  const base = `https://mt-market-data-client-api-v1.${MA_REGION}.agiliumtrade.ai/users/current/accounts/${MA_ACCOUNT}/historical-market-data/symbols`;
+  let err = "no symbol worked";
+  for (const sym of maSymbol ? [maSymbol] : MA_SYMBOLS) {
+    const r = await fetch(`${base}/${encodeURIComponent(sym)}/timeframes/${tf}/candles?limit=${n}`, {
+      headers: { "auth-token": MA_TOKEN, Accept: "application/json" },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!r.ok) {
+      err = `${sym}: HTTP ${r.status} ${(await r.text()).slice(0, 120)}`;
+      continue;
+    }
+    const arr: any[] = await r.json();
+    const rows: Candle[] = arr
+      .map((v) => ({ t: Date.parse(v.time), o: +v.open, h: +v.high, l: +v.low, c: +v.close }))
+      .filter((x) => Number.isFinite(x.t) && Number.isFinite(x.c))
+      .sort((a, b) => a.t - b.t);
+    if (!rows.length) {
+      err = `${sym}: no candles`;
+      continue;
+    }
+    maSymbol = sym;
+    return rows;
+  }
+  throw new Error(err);
+}
+
+function setSource(name: string) {
+  if (name === source) return;
+  const first = source === "";
+  source = name;
+  if (!first) void notify(`Data source is now: ${name}`, false);
+}
+
+async function fetchClosed(n = 120): Promise<Candle[]> {
+  let rows: Candle[] | null = null;
+  if (MA_TOKEN && MA_ACCOUNT && Date.now() >= maRetryAt) {
+    try {
+      rows = await fetchMetaApi(n);
+      setSource("Exness (MetaApi)");
+    } catch (e) {
+      maRetryAt = Date.now() + 600_000;
+      console.log("MetaApi failed, using Twelve Data for 10 min:", scrub(e));
+    }
+  }
+  if (!rows) {
+    rows = await fetchTwelve(n);
+    setSource("Twelve Data");
+  }
+  const now = Date.now();
+  return rows.filter((x) => x.t + CANDLE_MIN * 60_000 <= now);
+}
+
+function patterns(c: Candle, p: Candle, prior: Candle[]): [string[], string[]] {
+  const body = Math.abs(c.c - c.o);
+  const rng = c.h - c.l;
+  if (rng < MIN_RANGE) return [[], []];
+  const upper = c.h - Math.max(c.o, c.c);
+  const lower = Math.min(c.o, c.c) - c.l;
+  const bull: string[] = [];
+  const bear: string[] = [];
+  if (lower >= 2 * body && lower >= 0.5 * rng && upper <= 0.25 * rng) bull.push("Hammer");
+  if (upper >= 2 * body && upper >= 0.5 * rng && lower <= 0.25 * rng) bear.push("Shooting star");
+  if (c.c > c.o && p.c < p.o && c.c >= p.o && c.o <= p.c) bull.push("Bullish engulfing");
+  if (c.c < c.o && p.c > p.o && c.c <= p.o && c.o >= p.c) bear.push("Bearish engulfing");
+  if (prior.length) {
+    const lo = Math.min(...prior.map((x) => x.l));
+    const hi = Math.max(...prior.map((x) => x.h));
+    if (lo - c.l >= SWEEP_MIN && c.c - lo >= CLOSE_BACK_MIN && lower >= WICK_MIN * rng)
+      bull.push(`Sweep & reclaim of ${f1(lo)}`);
+    if (c.h - hi >= SWEEP_MIN && hi - c.c >= CLOSE_BACK_MIN && upper >= WICK_MIN * rng)
+      bear.push(`Sweep & rejection of ${f1(hi)}`);
+  }
+  return [bull, bear];
+}
+
+// plan score /10 (a checklist, not a win probability): trend 3 + reward:risk 3 + reasons 2 + your own level 1 + tight stop 1
+function planScore(trend: "with" | "against" | "na", rr: number, risk: number, reasons: number, ownLevel: boolean): number {
+  return (trend === "na" ? 1 : trend === "with" ? 3 : 0) + (rr >= 2 ? 3 : rr >= MIN_RR ? 2 : rr >= 1 ? 1 : 0) + (reasons >= 2 ? 2 : 1) + (ownLevel ? 1 : 0) + (risk <= 6 ? 1 : 0);
+}
+const gradeOf = (s: number) => (s >= 8 ? "Strong" : s >= 6 ? "Good" : s >= 4 ? "Average" : "Weak");
+
+// the ✅ / ⚠ lines under a trade plan
+function planNotes(side: "BUY" | "SELL", trend: number | null, withTrend: boolean, rr: number): string[] {
+  const notes: string[] = [];
+  if (trend !== null) notes.push(withTrend ? `✅ With the trend (${side === "BUY" ? "above" : "below"} EMA${EMA_PERIOD} ${B(f1(trend))})` : `⚠ Against the trend (${side === "BUY" ? "below" : "above"} EMA${EMA_PERIOD} ${B(f1(trend))}), higher risk`);
+  if (rr < MIN_RR) notes.push("⚠ Low reward for the risk, consider skipping");
+  return notes;
+}
+
+function setupText(side: "BUY" | "SELL", pats: string[], level: number, c: Candle, levels: number[], trend: number | null = null, tag = "", plan?: { sl: number; tp: number }, out?: Plan): string | null {
+  const entry = c.c;
+  const sl = plan ? plan.sl : side === "BUY" ? c.l - SL_BUFFER : c.h + SL_BUFFER;
+  const risk = side === "BUY" ? entry - sl : sl - entry;
+  if (risk <= 0 || risk > MAX_RISK) return null;
+  let tp: number;
+  if (plan) {
+    tp = plan.tp;
+    if ((tp - entry) * (side === "BUY" ? 1 : -1) <= 0) return null;
+  } else if (side === "BUY") {
+    const ahead = levels.filter((L) => L >= entry + risk).sort((a, b) => a - b);
+    tp = ahead.length ? ahead[0] : entry + 2 * risk;
+  } else {
+    const ahead = levels.filter((L) => L <= entry - risk).sort((a, b) => b - a);
+    tp = ahead.length ? ahead[0] : entry - 2 * risk;
+  }
+  const rr = Math.abs(tp - entry) / risk;
+  const icon = side === "BUY" ? "🟢" : "🔴";
+  const withTrend = trend !== null && (side === "BUY" ? c.c >= trend : c.c <= trend);
+  const score = planScore(trend === null ? "na" : withTrend ? "with" : "against", rr, risk, pats.length, tag === "");
+  const grade = gradeOf(score);
+  if (out) Object.assign(out, { entry, sl, tp, risk, rr, trend: trend === null ? "na" : withTrend ? "with" : "against", score });
+  // the reasons, in plain English (one bullet each); the raw pattern names stay in the tracker log
+  const why = pats.map((p) => `• ${plainReason(p, side)}`);
+  const candleBased = pats.some((p) => /^(Hammer|Shooting star|Bullish engulfing|Bearish engulfing|Sweep)/.test(p));
+  const ownLevel = pats.some((p) => /^(Break & retest|FVG retest|Double )/.test(p)); // these already name their own level
+  if (candleBased && !ownLevel) why.push(`• At price level ${B(f1(level))}${tag ? " (auto-detected)" : ""}`);
+  const notes = planNotes(side, trend, withTrend, rr);
+  return (
+    `${icon} ${side} — GOLD (${SYMBOL})\n` +
+    `⏰ 5-min candle ${B(`${local(c.t)}–${local(c.t + CANDLE_MIN * 60_000)}`)} (Dubai)\n\n` +
+    `📌 Why\n${why.join("\n")}\n\n` +
+    `📊 Trade plan\n` +
+    `Entry: around ${B(f1(entry))}\n` +
+    `Stop Loss: ${B(f1(sl))} (risk ${B(f1(risk))} points)\n` +
+    `Take Profit: ${B(f1(tp))} (reward ${B(f1(Math.abs(tp - entry)))} points)\n` +
+    `Reward : Risk = ${B(`${f1(rr)} : 1`)}\n` +
+    `⭐ Score: ${B(`${score}/10`)} (${grade})` +
+    (notes.length ? `\n\n${notes.join("\n")}` : "")
+  );
+}
+
+// Plain-English wording for each pattern name the detectors produce (side = BUY / SELL of the alert)
+function plainReason(p: string, side: "BUY" | "SELL"): string {
+  let m: RegExpMatchArray | null;
+  if (p === "Hammer") return "Hammer candle: buyers pushed price back up from the low";
+  if (p === "Shooting star") return "Shooting star candle: sellers pushed price back down from the high";
+  if (p === "Bullish engulfing") return "Bullish engulfing candle: buyers took control from sellers";
+  if (p === "Bearish engulfing") return "Bearish engulfing candle: sellers took control from buyers";
+  if ((m = p.match(/^Sweep & reclaim of ([\d.]+)$/))) return `Price dipped below ${B(m[1])}, then closed back above it`;
+  if ((m = p.match(/^Sweep & rejection of ([\d.]+)$/))) return `Price spiked above ${B(m[1])}, then closed back below it`;
+  if ((m = p.match(/^Break & retest of ([\d.]+)$/)))
+    return side === "BUY" ? `Price broke above ${B(m[1])}, came back to test it and held` : `Price broke below ${B(m[1])}, came back to test it and was rejected`;
+  if ((m = p.match(/^FVG retest ([\d.]+)-([\d.]+)$/)))
+    return `Price returned to a gap zone (${B(m[1])} to ${B(m[2])}) and ${side === "BUY" ? "held" : "was rejected"}`;
+  if ((m = p.match(/^Double (top|bottom) ([\d.]+)\/([\d.]+), neckline ([\d.]+): (.+)$/))) {
+    const what =
+      m[5] === "neckline broken"
+        ? m[1] === "top" ? `price fell below the dip between the two tops (${B(m[4])})` : `price rose above the peak between the two bottoms (${B(m[4])})`
+        : m[1] === "top" ? "price came back to the same high and was rejected" : "price came back to the same low and bounced";
+    return `Double ${m[1]} (${B(m[2])} / ${B(m[3])}): ${what}`;
+  }
+  return p;
+}
+
+// Which side of level L a candle closed on: +1 / -1 only if it closed at least BREAK_MIN beyond it, 0 if too close to call
+function sideOf(x: Candle, L: number): number {
+  return x.c >= L + BREAK_MIN ? 1 : x.c <= L - BREAK_MIN ? -1 : 0;
+}
+
+// +1 / -1 if candle k is the first close decisively above / below L since price was last decisively on the other side
+function breakAt(candles: Candle[], k: number, L: number, look = BREAK_LOOK): number {
+  const side = sideOf(candles[k], L);
+  if (!side) return 0;
+  for (let j = k - 1; j >= Math.max(0, k - look); j--) {
+    const sj = sideOf(candles[j], L);
+    if (sj) return sj === side ? 0 : side;
+  }
+  return 0;
+}
+
+// Entry / SL / TP idea for a level break: stop just beyond the broken level, target the next level (else 2R)
+function breakPlanData(dir: number, L: number, entry: number, levels: number[], trend: number | null): Plan | null {
+  const sell = dir < 0;
+  const sl = sell ? L + BRK_SL : L - BRK_SL;
+  const risk = sell ? sl - entry : entry - sl;
+  if (risk <= 0 || risk > MAX_RISK) return null;
+  const ahead = sell
+    ? levels.filter((x) => x <= entry - risk).sort((x, y) => y - x)
+    : levels.filter((x) => x >= entry + risk).sort((x, y) => x - y);
+  const tp = ahead.length ? ahead[0] : sell ? entry - 2 * risk : entry + 2 * risk;
+  const rr = Math.abs(tp - entry) / risk;
+  const tr = trend === null ? "na" : (sell ? entry <= trend : entry >= trend) ? "with" : "against";
+  return { entry, sl, tp, risk, rr, trend: tr, score: planScore(tr, rr, risk, 1, true) };
+}
+
+// Alert for a level break. kind "5m" = confirmed 5-minute close, "1m" = early heads-up from a 1-minute close.
+// The plan (entry / SL / TP / score) is also returned for the tracker; null when the stop would be too far away.
+function breakCard(kind: "5m" | "1m", dir: number, L: number, c: Candle, levels: number[], trend: number | null): { text: string; plan: Plan | null } {
+  const side = dir > 0 ? "BUY" : "SELL";
+  const word = dir > 0 ? "above" : "below";
+  const mins = kind === "5m" ? CANDLE_MIN : 1;
+  const plan = breakPlanData(dir, L, c.c, levels, trend);
+  const lines = [
+    kind === "5m" ? `${dir > 0 ? "⬆" : "⬇"} BREAK ${word.toUpperCase()} ${B(f1(L))} — GOLD (${SYMBOL})` : `⚡ EARLY BREAK ${word.toUpperCase()} ${B(f1(L))} — GOLD (${SYMBOL})`,
+    `⏰ ${mins}-min candle ${B(`${local(c.t)}–${local(c.t + mins * 60_000)}`)} (Dubai)`,
+    "",
+    "📌 What happened",
+    `Price closed ${word} ${B(f1(L))} on the ${mins}-min chart (close ${B(f1(c.c))})`,
+  ];
+  if (kind === "1m") lines.push("The 5-min candle close will confirm it.");
+  if (plan) {
+    lines.push(
+      "",
+      `📊 Trade idea: ${side}`,
+      `Entry: around ${B(f1(plan.entry))}`,
+      `Stop Loss: ${B(f1(plan.sl))} (risk ${B(f1(plan.risk))} points)`,
+      `Take Profit: ${B(f1(plan.tp))} (reward ${B(f1(Math.abs(plan.tp - plan.entry)))} points)`,
+      `Reward : Risk = ${B(`${f1(plan.rr)} : 1`)}`,
+      `⭐ Score: ${B(`${plan.score}/10`)} (${gradeOf(plan.score!)})`,
+    );
+    const notes = planNotes(side, trend, plan.trend === "with", plan.rr);
+    if (notes.length) lines.push("", ...notes);
+  }
+  return { text: lines.join("\n"), plan };
+}
+
+function breakAlerts(candles: Candle[], levels: number[], all: number[] = levels, trend: number | null = null): { text: string; dir: number; L: number; plan: Plan | null }[] {
+  const k = candles.length - 1;
+  const c = candles[k];
+  const out: { text: string; dir: number; L: number; plan: Plan | null }[] = [];
+  for (const L of levels) {
+    const b = breakAt(candles, k, L);
+    if (b) {
+      const card = breakCard("5m", b > 0 ? 1 : -1, L, c, all, trend);
+      out.push({ text: card.text, dir: b > 0 ? 1 : -1, L, plan: card.plan });
+    }
+  }
+  return out;
+}
+
+// Early heads-up from 1-minute candles: the latest closed 1m candle broke a manual level
+function earlyBreaks(c1: Candle[], levels: number[]): { L: number; dir: number; c: Candle }[] {
+  const k = c1.length - 1;
+  if (k < 1) return [];
+  const out: { L: number; dir: number; c: Candle }[] = [];
+  for (const L of levels) {
+    const b = breakAt(c1, k, L, 60);
+    if (b) out.push({ L, dir: b, c: c1[k] });
+  }
+  return out;
+}
+
+// First retest of a level that was broken by a 5m close: price returns to the level and holds.
+function findRetest(candles: Candle[], levels: number[]): { side: "BUY" | "SELL"; level: number } | null {
+  const n = candles.length;
+  const c = candles[n - 1];
+  for (const L of levels) {
+    for (let k = n - 2; k >= Math.max(1, n - 1 - RETEST_LOOKBACK); k--) {
+      const bk = breakAt(candles, k, L);
+      const up = bk > 0;
+      const down = bk < 0;
+      if (!up && !down) continue;
+      const between = candles.slice(k + 1, n - 1);
+      if (up) {
+        const held = between.every((x) => x.c > L);
+        const untouched = between.every((x) => x.l > L + RETEST_TOL);
+        const touch = c.l <= L + RETEST_TOL && c.l >= L - RETEST_DEPTH;
+        if (held && untouched && touch && c.c >= L + RETEST_CLOSE_MIN && c.c > c.o) return { side: "BUY", level: L };
+      } else {
+        const held = between.every((x) => x.c < L);
+        const untouched = between.every((x) => x.h < L - RETEST_TOL);
+        const touch = c.h >= L - RETEST_TOL && c.h <= L + RETEST_DEPTH;
+        if (held && untouched && touch && c.c <= L - RETEST_CLOSE_MIN && c.c < c.o) return { side: "SELL", level: L };
+      }
+      break; // only the most recent break of this level counts
+    }
+  }
+  return null;
+}
+
+function ema(candles: Candle[], period: number): number | null {
+  if (candles.length < period) return null;
+  let e = candles.slice(0, period).reduce((s, x) => s + x.c, 0) / period;
+  const k = 2 / (period + 1);
+  for (let i = period; i < candles.length; i++) e = candles[i].c * k + e * (1 - k);
+  return e;
+}
+
+// First return into an unfilled 3-candle fair value gap (imbalance): price dips into the gap and holds.
+function findFvg(candles: Candle[]): { side: "BUY" | "SELL"; lo: number; hi: number } | null {
+  const n = candles.length;
+  const c = candles[n - 1];
+  for (let i = n - 2; i >= Math.max(2, n - 1 - FVG_LOOKBACK); i--) {
+    const a = candles[i - 2], b = candles[i - 1], d = candles[i];
+    const between = candles.slice(i + 1, n - 1);
+    if (d.l - a.h >= FVG_MIN && b.c > b.o) {
+      const lo = a.h, hi = d.l;
+      const held = between.every((x) => x.c > lo);
+      const untouched = between.every((x) => x.l > hi);
+      const touch = c.l <= hi && c.l >= lo - FVG_DEPTH;
+      if (held && untouched && touch && c.c > hi && c.c > c.o) return { side: "BUY", lo, hi };
+    } else if (a.l - d.h >= FVG_MIN && b.c < b.o) {
+      const hi = a.l, lo = d.h;
+      const held = between.every((x) => x.c < hi);
+      const untouched = between.every((x) => x.h < lo);
+      const touch = c.h >= lo && c.h <= hi + FVG_DEPTH;
+      if (held && untouched && touch && c.c < lo && c.c < c.o) return { side: "SELL", lo, hi };
+    }
+  }
+  return null;
+}
+
+type Dbl = { side: "BUY" | "SELL"; p1: number; p2: number; neck: number; kind: string; sl: number; tp: number };
+
+// Double top (SELL) / double bottom (BUY).
+// "2nd top rejected": the last candle comes back to a swing extreme that already turned price once and closes away from it.
+// "neckline broken": the last close is the first decisive close through the pullback extreme between the two tops.
+function findDouble(candles: Candle[], side: "BUY" | "SELL"): Dbl | null {
+  const n = candles.length;
+  if (n < 2 * DT_N + DT_MIN_GAP + 2) return null;
+  const hi = side === "SELL";
+  const ex = (x: Candle) => (hi ? x.h : x.l);
+  const beyond = (a: number, b: number) => (hi ? a > b : a < b); // a lies past b in the pattern's direction
+  const c = candles[n - 1];
+  const sw: number[] = []; // confirmed swing extremes
+  for (let i = Math.max(DT_N, n - 1 - DT_LOOK); i < n - 1 - DT_N; i++) {
+    const win = candles.slice(i - DT_N, i + DT_N + 1);
+    const e = hi ? Math.max(...win.map((x) => x.h)) : Math.min(...win.map((x) => x.l));
+    if (ex(candles[i]) === e) sw.push(i);
+  }
+  const neckOf = (from: number, to: number) => {
+    const seg = candles.slice(from, to + 1);
+    return hi ? Math.min(...seg.map((x) => x.l)) : Math.max(...seg.map((x) => x.h));
+  };
+  // neckline broken: two confirmed tops, then the first decisive close through the neckline
+  for (let b = sw.length - 1; b >= 1; b--) {
+    const i2 = sw[b];
+    if (n - 1 - i2 > DT_BREAK_WINDOW) break;
+    for (let a = b - 1; a >= 0; a--) {
+      const i1 = sw[a];
+      if (i2 - i1 < DT_MIN_GAP) continue;
+      const p1 = ex(candles[i1]), p2 = ex(candles[i2]);
+      if (Math.abs(p1 - p2) > DT_TOL) continue;
+      const top = hi ? Math.max(p1, p2) : Math.min(p1, p2);
+      if (candles.slice(i1 + 1, i2).some((x) => beyond(ex(x), top))) continue;
+      const neck = neckOf(i1, i2);
+      const height = Math.abs(top - neck);
+      if (height < DT_DEPTH) continue;
+      if (candles.slice(i2 + 1).some((x) => beyond(ex(x), top + (hi ? DT_TOL : -DT_TOL)))) continue;
+      if (breakAt(candles, n - 1, neck) !== (hi ? -1 : 1)) continue;
+      const sl = hi ? Math.max(c.h, neck + DT_SL_FRAC * height) + SL_BUFFER : Math.min(c.l, neck - DT_SL_FRAC * height) - SL_BUFFER;
+      const tp = hi ? neck - height : neck + height;
+      return { side, p1, p2, neck, kind: "neckline broken", sl, tp };
+    }
+  }
+  // 2nd top rejected: the last candle is the second top
+  if (!DT_REJECT_ON) return null;
+  for (let s = sw.length - 1; s >= 0; s--) {
+    const i1 = sw[s];
+    if (n - 1 - i1 < DT_MIN_GAP) continue;
+    const p1 = ex(candles[i1]), p2 = ex(c);
+    if (Math.abs(p1 - p2) > DT_TOL) continue;
+    const top = hi ? Math.max(p1, p2) : Math.min(p1, p2);
+    const between = candles.slice(i1 + 1, n - 1);
+    if (between.some((x) => beyond(ex(x), top))) continue;
+    const neck = neckOf(i1 + 1, n - 2);
+    if (Math.abs(top - neck) < DT_DEPTH) continue;
+    const rng = c.h - c.l;
+    const reject = rng >= MIN_RANGE && (hi ? c.c < c.o && c.c - c.l <= 0.5 * rng : c.c > c.o && c.h - c.c <= 0.5 * rng);
+    if (!reject) continue;
+    return { side, p1, p2, neck, kind: "2nd top rejected", sl: hi ? top + SL_BUFFER : top - SL_BUFFER, tp: neck };
+  }
+  return null;
+}
+
+type Setup = { side: "BUY" | "SELL"; level: number; text: string; plan?: Plan; desc?: string };
+
+// Setups and level breaks seen on the last candle, before the cooldown is applied
+function rawSetups(candles: Candle[], levels: number[], manual: number[]): { setups: Setup[]; breaks: string[]; breakItems: TrackItem[] } {
+  const c = candles[candles.length - 1];
+  const p = candles[candles.length - 2];
+  const prior = candles.slice(Math.max(0, candles.length - 1 - LOOKBACK), candles.length - 1);
+  const [bull, bear] = patterns(c, p, prior);
+  const retest = findRetest(candles, levels);
+  const fvg = findFvg(candles);
+  const trend = ema(candles, EMA_PERIOD);
+  const bx = breakAlerts(candles, manual, levels, trend);
+  const breaks = bx.map((b) => b.text);
+  const breakItems: TrackItem[] = bx.flatMap((b) =>
+    b.plan ? [{ type: "break5m" as const, side: b.dir > 0 ? ("BUY" as const) : ("SELL" as const), desc: `5m close ${b.dir > 0 ? "above" : "below"} ${f1(b.L)}`, level: b.L, plan: b.plan, t: c.t }] : [],
+  );
+  const dTop = findDouble(candles, "SELL");
+  const dBot = findDouble(candles, "BUY");
+  const brokeUp = bx.some((b) => b.dir > 0);
+  const brokeDown = bx.some((b) => b.dir < 0);
+  const setups: Setup[] = [];
+  const sides: ["BUY" | "SELL", string[], number][] = [["BUY", bull, c.l], ["SELL", bear, c.h]];
+  for (const [side, basePats, price] of sides) {
+    let pats = [...basePats];
+    let level: number | undefined;
+    if (pats.length) {
+      const near = levels
+        .filter((L) => Math.abs(price - L) <= ZONE_TOL)
+        .sort((x, y) => Math.abs(price - x) - Math.abs(price - y));
+      if (near.length) level = near[0];
+      else pats = [];
+    }
+    if (retest && retest.side === side) {
+      pats.push(`Break & retest of ${f1(retest.level)}`);
+      level = retest.level;
+    }
+    let isFvgLevel = false;
+    if (fvg && fvg.side === side) {
+      pats.push(`FVG retest ${f1(fvg.lo)}-${f1(fvg.hi)}`);
+      level = side === "BUY" ? fvg.hi : fvg.lo;
+      isFvgLevel = true;
+    }
+    const dbl = side === "BUY" ? dBot : dTop;
+    let plan: { sl: number; tp: number } | undefined;
+    if (dbl) {
+      pats.push(`Double ${side === "BUY" ? "bottom" : "top"} ${f1(dbl.p1)}/${f1(dbl.p2)}, neckline ${f1(dbl.neck)}: ${dbl.kind}`);
+      level = dbl.kind === "neckline broken" ? dbl.neck : side === "BUY" ? Math.min(dbl.p1, dbl.p2) : Math.max(dbl.p1, dbl.p2);
+      isFvgLevel = true; // a pattern level, not one of the list
+      plan = { sl: dbl.sl, tp: dbl.tp };
+    }
+    if (!pats.length || level === undefined) continue;
+    if ((side === "SELL" && brokeUp) || (side === "BUY" && brokeDown)) continue; // don't fight a level break
+    const lv = level;
+    const tag = isFvgLevel || manual.some((m) => Math.abs(m - lv) < 0.05) ? "" : " (auto)";
+    const info = {} as Plan;
+    const t = setupText(side, pats, level, c, levels, trend, tag, plan, info);
+    if (t) setups.push({ side, level, text: t, plan: info, desc: pats.join(" + ") });
+  }
+  // BUY and SELL on the same candle contradict each other: keep the one that agrees with the EMA trend
+  if (setups.length === 2 && trend !== null) {
+    const keep = c.c >= trend ? "BUY" : "SELL";
+    const kept = setups.find((x) => x.side === keep)!;
+    kept.text += `\n\nℹ A ${keep === "BUY" ? "SELL" : "BUY"} signal on this candle was skipped (against the trend)`;
+    return { setups: [kept], breaks, breakItems };
+  }
+  return { setups, breaks, breakItems };
+}
+
+// A setup alert that was really sent: candle time, side, level. The cooldown remembers these.
+type SentSetup = { t: number; side: "BUY" | "SELL"; level: number };
+const COOLDOWN_MS = COOLDOWN_N * CANDLE_MIN * 60_000;
+const sentState: SentSetup[] = [];
+
+function onCooldown(sent: SentSetup[], t: number, s: Setup): boolean {
+  return sent.some((x) => t - x.t <= COOLDOWN_MS && x.side === s.side && Math.abs(x.level - s.level) <= SAME_LEVEL);
+}
+
+// What the cooldown would have sent over the last candles. Used once at start-up to seed the memory.
+function replaySent(candles: Candle[], levels: number[], manual: number[]): SentSetup[] {
+  const sent: SentSetup[] = [];
+  for (let k = Math.max(2, candles.length - 1 - 2 * COOLDOWN_N); k < candles.length; k++) {
+    const sub = candles.slice(0, k + 1);
+    const t = sub[k].t;
+    for (const s of rawSetups(sub, levels, manual).setups) {
+      if (!onCooldown(sent, t, s)) sent.push({ t, side: s.side, level: s.level });
+    }
+  }
+  return sent;
+}
+
+// levels = every level used for patterns / targets; manual = your own levels (the only ones that get "5m CLOSE" alerts)
+// state = the cooldown memory (pass sentState). Without it the old stateless re-simulation is used.
+// track = optional collector: gets the structured plan of every alert returned (for the alert tracker)
+function evaluate(candles: Candle[], levels: number[], manual: number[] = levels, state?: SentSetup[], track?: TrackItem[]): string[] {
+  const n = candles.length;
+  if (n < 3) return [];
+  if (state) {
+    const t = candles[n - 1].t;
+    const raw = rawSetups(candles, levels, manual);
+    const kept = raw.setups.filter((s) => !onCooldown(state, t, s));
+    for (const s of kept) state.push({ t, side: s.side, level: s.level });
+    while (state.length && t - state[0].t > 4 * COOLDOWN_MS) state.shift(); // forget old entries
+    if (track) addTrackItems(track, kept, raw.breakItems, t);
+    return [...kept.map((x) => x.text), ...raw.breaks];
+  }
+  // replay the recent candles so the same side + level isn't repeated within COOLDOWN_N candles
+  const sent: { k: number; s: Setup }[] = [];
+  let cur: { setups: Setup[]; breaks: string[]; breakItems: TrackItem[] } = { setups: [], breaks: [], breakItems: [] };
+  for (let k = Math.max(2, n - 1 - 2 * COOLDOWN_N); k < n; k++) {
+    const raw = rawSetups(candles.slice(0, k + 1), levels, manual);
+    const kept = raw.setups.filter(
+      (s) => !sent.some((x) => k - x.k <= COOLDOWN_N && x.s.side === s.side && Math.abs(x.s.level - s.level) <= SAME_LEVEL),
+    );
+    for (const s of kept) sent.push({ k, s });
+    cur = { setups: kept, breaks: raw.breaks, breakItems: raw.breakItems };
+  }
+  if (track) addTrackItems(track, cur.setups, cur.breakItems, candles[n - 1].t);
+  return [...cur.setups.map((x) => x.text), ...cur.breaks];
+}
+
+// Extra levels: swing highs/lows of the last candles plus every multiple of ROUND_STEP, near price, away from your manual levels
+function autoLevels(candles: Candle[], manual: number[]): number[] {
+  const n = candles.length;
+  if (!n) return [];
+  const last = candles[n - 1].c;
+  const out: number[] = [];
+  const add = (L: number) => {
+    if (Math.abs(L - last) > AUTO_RANGE) return;
+    if ([...manual, ...out].some((x) => Math.abs(x - L) < AUTO_MERGE)) return;
+    out.push(Math.round(L * 10) / 10);
+  };
+  for (let i = SWING_N; i < n - SWING_N; i++) {
+    const win = candles.slice(i - SWING_N, i + SWING_N + 1);
+    if (candles[i].h >= Math.max(...win.map((x) => x.h))) add(candles[i].h);
+    if (candles[i].l <= Math.min(...win.map((x) => x.l))) add(candles[i].l);
+  }
+  for (let L = Math.ceil((last - AUTO_RANGE) / ROUND_STEP) * ROUND_STEP; L <= last + AUTO_RANGE; L += ROUND_STEP) add(L);
+  return out;
+}
+
+// Telegram can't colour text, so a coloured dot shows the candle colour: green = closed up, red = closed down
+function candleIcon(c: Candle): string {
+  return c.c > c.o ? "🟢" : c.c < c.o ? "🔴" : "⚪";
+}
+
+function statusText(c: Candle, levels: number[]): string {
+  const below = levels.filter((L) => L <= c.c).sort((a, b) => a - b);
+  const above = levels.filter((L) => L > c.c).sort((a, b) => a - b);
+  const lines = [`${candleIcon(c)} Close ${c.c.toFixed(2)},`, `Candle ${local(c.t)}`, "no signal"];
+  const lv: string[] = [];
+  if (below.length) lv.push(`↓ ${f1(below[below.length - 1])} (-${f1(c.c - below[below.length - 1])})`);
+  if (above.length) lv.push(`↑ ${f1(above[0])} (+${f1(above[0] - c.c)})`);
+  if (lv.length) lines.push("nearest levels", ...lv);
+  return lines.join("\n");
+}
+
+// ------------------------ candle-close alerts (v8.7) ---------------------------
+// When a 1-hour, 4-hour or daily candle closes (broker time = UTC on Exness) a message with Open / High / Low / Close is sent.
+// The daily message also shows the price the new day opened at. Needs no signal; HTF_ALERTS=0 turns it off, HTF_FRAMES="1h,4h,1d" picks the frames.
+type Htf = { tf: string; td: string; ms: number; name: string; icon: string };
+const HTF_ON = Bun.env.HTF_ALERTS !== "0";
+const HTF_ALL: Htf[] = [
+  { tf: "1h", td: "1h", ms: 3600_000, name: "1-HOUR", icon: "🕐" },
+  { tf: "4h", td: "4h", ms: 4 * 3600_000, name: "4-HOUR", icon: "🕓" },
+  { tf: "1d", td: "1day", ms: 86400_000, name: "DAILY", icon: "📅" },
+];
+const HTF_PICK = (Bun.env.HTF_FRAMES ?? "1h,4h,1d").split(",").map((x) => x.trim().toLowerCase());
+const HTF_USE = HTF_ALL.filter((f) => HTF_PICK.includes(f.tf));
+
+async function fetchHtf(f: Htf, n = 4): Promise<{ rows: Candle[]; src: string }> {
+  if (MA_TOKEN && MA_ACCOUNT && Date.now() >= maRetryAt) {
+    try {
+      return { rows: await fetchMetaApi(n, f.tf), src: "Exness" };
+    } catch (e) {
+      console.log(`HTF ${f.tf} MetaApi failed:`, scrub(e));
+    }
+  }
+  return { rows: await fetchTwelve(n, f.td), src: "Twelve Data" };
+}
+
+function htfText(f: Htf, c: Candle, nextOpen: number | null, src: string): string {
+  const f2 = (x: number) => x.toFixed(2);
+  const chg = c.c - c.o;
+  const day = (t: number) => new Date(t + LOCAL_UTC_OFFSET * 3600_000).toUTCString().slice(5, 11);
+  const when = f.tf === "1d" ? `${day(c.t)} ${local(c.t)} – ${day(c.t + f.ms)} ${local(c.t + f.ms)}` : `${local(c.t)}–${local(c.t + f.ms)}`;
+  const dir = chg > 0 ? `🟢 Closed up by ${B(f2(chg))} points` : chg < 0 ? `🔴 Closed down by ${B(f2(-chg))} points` : "⚪ Closed flat";
+  return [
+    `${f.icon} ${f.name} candle closed — GOLD (${SYMBOL})`,
+    `⏰ ${B(when)} (Dubai)`,
+    "",
+    dir,
+    "",
+    `Open: ${B(f2(c.o))}`,
+    `High: ${B(f2(c.h))}`,
+    `Low: ${B(f2(c.l))}`,
+    `Close: ${B(f2(c.c))}`,
+    `Range: ${B(f2(c.h - c.l))} points`,
+    ...(f.tf === "1d" && nextOpen !== null ? ["", `🌅 New day opened at ${B(f2(nextOpen))} (${local(c.t + f.ms)} Dubai)`] : []),
+    ...(src === "Exness" ? [] : ["", `Source: ${src} (may differ slightly from Exness)`]),
+  ].join("\n");
+}
+
+// closeT = the moment a 5m candle just closed. Returns the message for every frame that closes at that moment (or null).
+async function htfAlert(closeT: number, now = Date.now()): Promise<string | null> {
+  if (!HTF_ON || now - closeT > 15 * 60_000) return null; // skip old boundaries (e.g. after an outage)
+  const parts: string[] = [];
+  for (const f of HTF_USE) {
+    if (closeT % f.ms !== 0) continue;
+    try {
+      let c: Candle | undefined;
+      let nx: Candle | undefined;
+      let src = "";
+      for (let a = 0; a < 2 && !c; a++) {
+        if (a) await sleep(20_000); // the feed may need a moment to finalise the candle
+        const r = await fetchHtf(f);
+        src = r.src;
+        c = r.rows.find((x) => x.t === closeT - f.ms);
+        nx = r.rows.find((x) => x.t === closeT);
+      }
+      if (!c) {
+        console.log(`HTF ${f.tf}: candle ${new Date(closeT - f.ms).toISOString()} not in the feed, skipped`);
+        continue;
+      }
+      parts.push(htfText(f, c, nx ? nx.o : null, src));
+    } catch (e) {
+      console.log(`HTF ${f.tf} failed:`, scrub(e));
+    }
+  }
+  return parts.length ? parts.join("\n\n──────────\n\n") : null;
+}
+
+// html=true: the text may contain <b>..</b> (bold), everything else is escaped. If Telegram rejects it, the plain text is sent instead, so no alert is lost.
+async function sendTo(chat: string, text: string, html = false) {
+  try {
+    const send = (body: Record<string, string>) =>
+      fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(body).toString(),
+        signal: AbortSignal.timeout(15000),
+      });
+    let r = await send(html ? { chat_id: chat, text: toHtml(text), parse_mode: "HTML" } : { chat_id: chat, text });
+    if (!r.ok && html) {
+      console.log(`Telegram rejected the bold text (chat ${chat}), sending plain:`, r.status, scrub(await r.text()));
+      r = await send({ chat_id: chat, text: stripTags(text) });
+    }
+    if (!r.ok) console.log(`Telegram error (chat ${chat}):`, r.status, scrub(await r.text()));
+  } catch (e) {
+    console.log(`Telegram error (chat ${chat}):`, scrub(e));
+  }
+}
+
+// toGroup=false keeps a message private (status lines, warnings)
+async function notify(text: string, toGroup = true) {
+  const html = text.includes("<b>");
+  console.log(`\n[${new Date().toISOString()}]\n${stripTags(text)}\n`);
+  if (!TG_TOKEN) return;
+  if (TG_CHAT) await sendTo(TG_CHAT, text, html);
+  if (toGroup && TG_GROUP) await sendTo(TG_GROUP, text, html);
+}
+
+async function sleepToNextClose() {
+  const now = Date.now() / 1000;
+  const step = CANDLE_MIN * 60;
+  const target = (Math.floor(now / step) + 1) * step + POLL_DELAY;
+  await sleep(Math.max(1, target - now) * 1000);
+}
+
+// ------------------------------ alert tracker (v8.2) ---------------------------
+// Follows every alert that has an entry/SL/TP on later 5m candles until TP, SL or TRACK_MAX candles (then it is closed at the market).
+// Results are in R (1R = the planned stop distance); "net" subtracts TRACK_COST pts. Same candle touching both SL and TP counts as a loss.
+// Fills are idealised (no real spread/slippage). This never changes, delays or blocks an alert.
+type Plan = { entry: number; sl: number; tp: number; risk: number; rr: number; trend: "with" | "against" | "na"; score?: number };
+type SmcFlags = { in_killzone: string; swept_liq: string; at_ob: string; in_fvg: string; zone: string; choch_recent: string; qml: string };
+type SmcSent = { type: string; dir: number; t: number; key: string };
+// limit = the plan's entry is a resting limit order: the tracker waits for a fill (SMC_FILL_CANDLES) before following SL/TP (v9.0, silver bullet only)
+type TrackItem = { type: "setup" | "break5m" | "early1m" | "sweep_choch" | "qml_retest" | "silver_bullet"; side: "BUY" | "SELL"; desc: string; level: number; plan: Plan; t: number; flags?: SmcFlags; limit?: boolean };
+type Tracked = TrackItem & { id: string; from: number; chop: number; last: number; n: number; mfe: number; mae: number; filled?: boolean; pend?: number; pendLast?: number };
+type Done = { a: Tracked; result: "TP" | "SL" | "SL_both" | "TIMEOUT"; exit: number; gross: number; net: number; t: number };
+
+const OLD_HEAD = "id,candle_utc,type,side,pattern,level,entry,sl,tp,risk_pts,rr_plan,trend,chop,result,exit,candles,mfe_r,mae_r,r_gross,r_net,resolved_utc,score"; // v8.9 header (22 columns, with score)
+const OLD_HEAD21 = OLD_HEAD.replace(",score", ""); // v8.2-v8.4 header (21 columns)
+const FLAG_COLS = ["in_killzone", "swept_liq", "at_ob", "in_fvg", "zone", "choch_recent", "qml"]; // v9.0: appended at the END
+const TRACK_HEAD = OLD_HEAD + "," + FLAG_COLS.join(",");
+const trackOpen: Tracked[] = [];
+const trackState = { seq: 0, since: 0, lastSummaryAt: 0, recent: [] as { L: number; dir: number; t: number }[], smcSent: [] as SmcSent[] };
+
+function addTrackItems(track: TrackItem[], kept: Setup[], breakItems: TrackItem[], t: number) {
+  for (const s of kept) if (s.plan) track.push({ type: "setup", side: s.side, desc: s.desc ?? "", level: s.level, plan: s.plan, t });
+  track.push(...breakItems);
+}
+
+function trackSave() {
+  if (!TRACK_ON) return;
+  try {
+    writeFileSync(TRACK_STATE_FILE, JSON.stringify({ open: trackOpen, state: trackState }));
+  } catch (e) {
+    console.log("Tracker save failed:", scrub(e));
+  }
+}
+
+function trackLoad() {
+  if (!TRACK_ON) return;
+  try {
+    if (existsSync(TRACK_STATE_FILE)) {
+      const j = JSON.parse(readFileSync(TRACK_STATE_FILE, "utf8"));
+      trackOpen.length = 0;
+      trackOpen.push(...(j.open ?? []));
+      Object.assign(trackState, j.state ?? {});
+    }
+    if (!trackState.since) trackState.since = Date.now();
+    if (!existsSync(TRACK_FILE)) writeFileSync(TRACK_FILE, TRACK_HEAD + "\n");
+    else console.log("CSV check:", migrateCsv(TRACK_FILE));
+  } catch (e) {
+    console.log("Tracker load failed:", scrub(e));
+  }
+}
+
+// v9.0: an existing v8.9 CSV (22 columns; a 21-column one also works) gets the 7 flag columns at the end; old rows keep blanks. Safe: backup + temp file + rename.
+function migrateCsv(file: string): "none" | "ok" | "migrated" | "unknown" {
+  if (!existsSync(file)) return "none";
+  const lines = readFileSync(file, "utf8").split(/\r?\n/);
+  const head = lines[0].trim();
+  if (head === TRACK_HEAD) return "ok";
+  if (head === "") {
+    writeFileSync(file, TRACK_HEAD + "\n" + lines.slice(1).filter((l) => l.trim()).map((l) => padRow(l)).join("\n") + (lines.slice(1).some((l) => l.trim()) ? "\n" : ""));
+    return "migrated";
+  }
+  if (head !== OLD_HEAD && head !== OLD_HEAD21) {
+    console.log("CSV header is not the v8.9 header, left untouched:", head.slice(0, 80));
+    return "unknown";
+  }
+  const bak = file + ".v89.bak";
+  if (!existsSync(bak)) writeFileSync(bak, readFileSync(file));
+  const rows = lines.slice(1).filter((l) => l.trim()).map((l) => padRow(head === OLD_HEAD21 ? l + "," : l)); // 21-col rows get a blank score first
+  const tmp = file + ".tmp";
+  writeFileSync(tmp, [TRACK_HEAD, ...rows].join("\n") + "\n");
+  renameSync(tmp, file);
+  return "migrated";
+}
+const COLS_OLD = OLD_HEAD.split(",").length;
+function padRow(l: string): string {
+  const n = l.split(",").length;
+  return n >= COLS_OLD + FLAG_COLS.length ? l : l + ",".repeat(COLS_OLD + FLAG_COLS.length - n);
+}
+
+// from = start time of the first 5m candle that may count for these alerts
+function trackAdd(items: TrackItem[], from: number) {
+  if (!TRACK_ON || !items.length) return;
+  for (const it of items) {
+    if (it.flags === undefined) it.flags = smcFlagsForItem(it); // v8.3: flags on every alert (the 1m early alerts get them here)
+    let chop = 0; // level breaks only: an opposite-direction break alert on the same level within the last 30 min
+    if (it.type === "break5m" || it.type === "early1m") {
+      const dir = it.side === "BUY" ? 1 : -1;
+      trackState.recent = trackState.recent.filter((r) => it.t - r.t <= 30 * 60_000);
+      chop = trackState.recent.filter((r) => Math.abs(r.L - it.level) < 0.05 && r.dir === -dir).length;
+      trackState.recent.push({ L: it.level, dir, t: it.t });
+    }
+    trackState.seq++;
+    const id = `${new Date(it.t).toISOString().slice(0, 16).replace(/[-:T]/g, "")}-${trackState.seq}`;
+    trackOpen.push({ ...it, id, from, chop, last: 0, n: 0, mfe: 0, mae: 0 });
+  }
+  trackSave();
+}
+
+// Feed one closed 5m candle to an open alert; returns the result once it is decided
+function stepAlert(a: Tracked, c: Candle): Done | null {
+  if (c.t < a.from || c.t <= a.last) return null;
+  a.last = c.t;
+  a.n++;
+  const buy = a.side === "BUY";
+  const p = a.plan;
+  a.mfe = Math.max(a.mfe, (buy ? c.h - p.entry : p.entry - c.l) / p.risk);
+  a.mae = Math.max(a.mae, (buy ? p.entry - c.l : c.h - p.entry) / p.risk);
+  const hitSl = buy ? c.l <= p.sl : c.h >= p.sl;
+  const hitTp = buy ? c.h >= p.tp : c.l <= p.tp;
+  const done = (result: Done["result"], exit: number, gross: number): Done => ({ a, result, exit, gross, net: gross - TRACK_COST / p.risk, t: c.t + CANDLE_MIN * 60_000 });
+  if (hitSl && hitTp) return done("SL_both", p.sl, -1);
+  if (hitSl) return done("SL", p.sl, -1);
+  if (hitTp) return done("TP", p.tp, p.rr);
+  if (a.n >= TRACK_MAX || c.t - a.from >= (TRACK_MAX - 1) * CANDLE_MIN * 60_000)
+    return done("TIMEOUT", c.c, (buy ? c.c - p.entry : p.entry - c.c) / p.risk);
+  return null;
+}
+
+const csvClean = (s: string) => s.replace(/[,"\r\n]/g, ";");
+
+function csvRow(d: Done): string {
+  const a = d.a;
+  const p = a.plan;
+  const f = (x: number) => x.toFixed(2);
+  return [
+    a.id, new Date(a.t).toISOString().slice(0, 16), a.type, a.side, csvClean(a.desc), f(a.level), f(p.entry), f(p.sl), f(p.tp), f(p.risk), f(p.rr),
+    p.trend, a.chop, d.result, f(d.exit), a.n, f(a.mfe), f(a.mae), f(d.gross), f(d.net), new Date(d.t).toISOString().slice(0, 16), p.score ?? "",
+    ...FLAG_COLS.map((k) => (a.flags ? (a.flags as any)[k] ?? "" : "")),
+  ].join(",");
+}
+
+// v8.3: fill logic for limit-entry alerts. Fill = the candle trades through the entry. On the fill candle only the stop is checked (order inside a candle is unknown).
+function pendStep(a: Tracked, c: Candle): Done | "wait" | "cancel" | null {
+  if (!a.limit || a.filled) return null;
+  if (c.t < a.from || c.t <= (a.pendLast ?? 0)) return "wait";
+  a.pendLast = c.t;
+  a.pend = (a.pend ?? 0) + 1;
+  const buy = a.side === "BUY";
+  const p = a.plan;
+  if (buy ? c.l <= p.entry : c.h >= p.entry) {
+    a.filled = true;
+    a.last = c.t;
+    a.from = c.t + CANDLE_MIN * 60_000; // follow from the next candle
+    if (buy ? c.l <= p.sl : c.h >= p.sl) {
+      a.n = 1;
+      return { a, result: "SL", exit: p.sl, gross: -1, net: -1 - TRACK_COST / p.risk, t: c.t + CANDLE_MIN * 60_000 };
+    }
+    return "wait";
+  }
+  if (buy ? c.h >= p.tp : c.l <= p.tp) return "cancel"; // ran to the target without a fill
+  return a.pend >= SMC_FILL_N ? "cancel" : "wait";
+}
+
+// Feed one new closed candle to every open alert; finished ones are written to the CSV and the log
+function trackResolve(c: Candle): Done[] {
+  if (!TRACK_ON || !trackOpen.length) return [];
+  const done: Done[] = [];
+  const still: Tracked[] = [];
+  for (const a of trackOpen) {
+    const pre = pendStep(a, c); // v8.3: resting limit orders wait for their fill first (other alerts: always null)
+    if (pre === "cancel") {
+      console.log(`TRACK NOFILL ${a.id} ${a.type} ${a.side} entry ${f1(a.plan.entry)} (limit never filled, not scored)`);
+      continue;
+    }
+    if (pre === "wait") {
+      still.push(a);
+      continue;
+    }
+    const d = pre ?? stepAlert(a, c);
+    if (d) done.push(d);
+    else still.push(a);
+  }
+  trackOpen.length = 0;
+  trackOpen.push(...still);
+  for (const d of done) {
+    const row = csvRow(d);
+    console.log("TRACK", row);
+    try {
+      appendFileSync(TRACK_FILE, row + "\n");
+    } catch (e) {
+      console.log("Tracker write failed:", scrub(e));
+    }
+  }
+  trackSave();
+  return done;
+}
+
+function resultText(d: Done): string {
+  const a = d.a;
+  const mark = d.result === "TP" ? "✅ TP" : d.result === "TIMEOUT" ? "⏱ timeout" : "❌ SL";
+  return `📊 ${a.side} ${a.desc} @${f1(a.plan.entry)} → ${mark} ${d.net >= 0 ? "+" : ""}${d.net.toFixed(1)}R net (${a.n * CANDLE_MIN} min)`;
+}
+
+function trackRows(): string[][] {
+  try {
+    return readFileSync(TRACK_FILE, "utf8").split("\n").slice(1).filter(Boolean).map((l) => l.split(","));
+  } catch {
+    return [];
+  }
+}
+
+type Stat = { n: number; w: number; l: number; t: number; r: number };
+function stat(rows: string[][]): Stat {
+  const s: Stat = { n: rows.length, w: 0, l: 0, t: 0, r: 0 };
+  for (const r of rows) {
+    if (r[13] === "TP") s.w++;
+    else if (r[13] === "TIMEOUT") s.t++;
+    else s.l++;
+    s.r += Number(r[19]) || 0;
+  }
+  return s;
+}
+const sg = (x: number) => (x >= 0 ? "+" : "") + x.toFixed(1);
+const fmtStat = (s: Stat) => (s.n ? `${s.n} (${s.w}W/${s.l}L/${s.t}T) ${sg(s.r)}R` : "0");
+const dubai = (ms: number) => new Date(ms + LOCAL_UTC_OFFSET * 3600_000).toISOString().slice(0, 16).replace("T", " ");
+
+// One alert, resolved (CSV row) or still open, for the per-side totals
+type Issued = { side: string; score: number | null; result: string; net: number };
+function issuedSince(sinceMs: number): Issued[] {
+  const out: Issued[] = [];
+  for (const r of trackRows()) {
+    if (Date.parse(r[1] + ":00Z") < sinceMs) continue;
+    out.push({ side: r[3], score: r[21] ? Number(r[21]) : null, result: r[13] === "TP" ? "TP" : r[13] === "TIMEOUT" ? "T" : "SL", net: Number(r[19]) || 0 });
+  }
+  for (const a of trackOpen) if (a.t >= sinceMs) out.push({ side: a.side, score: a.plan.score ?? null, result: "OPEN", net: 0 });
+  return out;
+}
+
+function sideLine(icon: string, side: string, xs: Issued[]): string {
+  const m = xs.filter((x) => x.side === side);
+  if (!m.length) return `${icon} ${side}: ${B(0)} trades`;
+  const c = (r: string) => m.filter((x) => x.result === r).length;
+  const sc = m.filter((x) => x.score !== null).map((x) => x.score as number);
+  const avg = sc.length ? ` | ⭐ avg ${B((sc.reduce((a, b) => a + b, 0) / sc.length).toFixed(1))}/10` : "";
+  const net = m.reduce((a, x) => a + x.net, 0);
+  return `${icon} ${side}: ${B(m.length)} trades | ✅ ${B(c("TP"))} ❌ ${B(c("SL"))} ⏱ ${B(c("T"))} ⏳ ${B(c("OPEN"))}${avg} | ${B(sg(net) + "R")}`;
+}
+
+function bandLine(label: string, xs: Issued[], lo: number, hi: number): string {
+  const m = xs.filter((x) => x.score !== null && (x.score as number) >= lo && (x.score as number) <= hi);
+  if (!m.length) return `${label}: ${B(0)}`;
+  const n = (side: string, r?: string) => m.filter((x) => x.side === side && (!r || x.result === r)).length;
+  const w = m.filter((x) => x.result === "TP").length;
+  const l = m.filter((x) => x.result === "SL").length;
+  return `${label}: ${B(m.length)} trades (BUY ${B(n("BUY"))} / SELL ${B(n("SELL"))}) | ✅ ${B(w)} ❌ ${B(l)}`;
+}
+
+function summaryText(sinceMs: number): string | null {
+  const all = trackRows();
+  const rows = all.filter((r) => Date.parse(r[20] + ":00Z") > sinceMs);
+  if (!rows.length && !trackOpen.length) return null;
+  const by = (f: (r: string[]) => boolean) => fmtStat(stat(rows.filter(f)));
+  const tot = stat(all);
+  const xs = issuedSince(sinceMs);
+  const cnt = (r: string) => xs.filter((x) => x.result === r).length;
+  return [
+    `📊 Alert scorecard since ${dubai(sinceMs)} (Dubai)`,
+    "",
+    `📅 ${B("Trades today")}`,
+    sideLine("🟢", "BUY", xs),
+    sideLine("🔴", "SELL", xs),
+    `Total: ${B(xs.length)} trades | ✅ ${B(cnt("TP"))} ❌ ${B(cnt("SL"))} ⏱ ${B(cnt("T"))} ⏳ ${B(cnt("OPEN"))}`,
+    "",
+    `⭐ ${B("By confidence score")} (out of 10)`,
+    bandLine("Strong 8-10", xs, 8, 10),
+    bandLine("Good 6-7", xs, 6, 7.99),
+    bandLine("Average/Weak 1-5", xs, 0, 5.99),
+    "✅ target hit | ❌ stop hit | ⏱ timed out | ⏳ still open",
+    "",
+    `Resolved: ${fmtStat(stat(rows))}`,
+    `By type: setup ${by((r) => r[2] === "setup")} | 5m break ${by((r) => r[2] === "break5m")} | early 1m ${by((r) => r[2] === "early1m")}`,
+    `Trend: with ${by((r) => r[11] === "with")} | against ${by((r) => r[11] === "against")}`,
+    `Score: 8-10 ${by((r) => Number(r[21]) >= 8)} | 6-7 ${by((r) => Number(r[21]) >= 6 && Number(r[21]) < 8)} | 1-5 ${by((r) => r[21] !== "" && r[21] !== undefined && Number(r[21]) < 6)}`,
+    `Break alerts right after a flip on the same level (chop): ${by((r) => (r[2] === "break5m" || r[2] === "early1m") && r[12] !== "0")}`,
+    `All time (since ${dubai(trackState.since)}): ${tot.n} alerts, win ${tot.n ? Math.round((100 * tot.w) / tot.n) : 0}%, avg ${sg(tot.n ? tot.r / tot.n : 0)}R, total ${sg(tot.r)}R`,
+    `Still open: ${trackOpen.length}`,
+    `R = planned stop distance, net of ${TRACK_COST} pts cost. Idealised fills, not real trades.`,
+  ].join("\n") + smcSummaryText(all, rows);
+}
+
+async function sendFile(chat: string, name: string, body: string) {
+  try {
+    const fd = new FormData();
+    fd.append("chat_id", chat);
+    fd.append("document", new Blob([body], { type: "text/csv" }), name);
+    const r = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendDocument`, { method: "POST", body: fd, signal: AbortSignal.timeout(30000) });
+    if (!r.ok) console.log(`Telegram file error (chat ${chat}):`, r.status, scrub(await r.text()));
+  } catch (e) {
+    console.log(`Telegram file error (chat ${chat}):`, scrub(e));
+  }
+}
+
+// Once a day after TRACK_SUM_HOUR (UTC): private scorecard since the previous one, with the CSV attached
+async function trackSummary() {
+  if (!TRACK_ON || !TG_TOKEN || !TG_SUMMARY) return;
+  const now = Date.now();
+  const d = new Date(now);
+  if (d.getUTCHours() < TRACK_SUM_HOUR) return;
+  if (trackState.lastSummaryAt >= Date.parse(d.toISOString().slice(0, 10) + "T00:00:00Z") + TRACK_SUM_HOUR * 3600_000) return; // already sent today
+  const text = summaryText(trackState.lastSummaryAt || trackState.since || 0);
+  trackState.lastSummaryAt = now;
+  trackSave();
+  if (!text) return;
+  await sendTo(TG_SUMMARY, text, text.includes("<b>"));
+  try {
+    await sendFile(TG_SUMMARY, "alert_log.csv", readFileSync(TRACK_FILE, "utf8"));
+  } catch {}
+}
+
+// ------------------------------ SMC / ICT / QML layer (v8.3) ---------------------
+// Additive only: flags on every alert + three new alert types. Never changes or blocks an existing alert. All times UTC (candle open time).
+// Everything runs on CLOSED 5m candles from one rolling store (smcStore); 15m / 1h bias is aggregated from the same candles (no extra API calls).
+// Every detector sits behind SMC_DETECTORS and a try/catch: an error is logged, the detector returns nothing, the bot carries on.
+const numEnv = (k: string, d: number) => {
+  const raw = Bun.env[k];
+  const v = Number(raw);
+  return raw !== undefined && raw !== "" && Number.isFinite(v) ? v : d;
+};
+const SMC_ON = (Bun.env.SMC_ON ?? "1") !== "0"; // master switch: 0 = exactly v8.2
+const SMC_FLAGS_ON = (Bun.env.SMC_FLAGS_ON ?? "1") !== "0"; // flag columns + tag line on existing alerts
+const SMC_TYPES = new Set(
+  (Bun.env.SMC_TYPES_ON ?? "A,B,C").toUpperCase().split(/[,\s]+/).filter(Boolean)
+    .map((x) => (x === "SWEEP_CHOCH" ? "A" : x === "QML_RETEST" ? "B" : x === "SILVER_BULLET" ? "C" : x)),
+);
+const SMC_DET = new Set((Bun.env.SMC_DETECTORS ?? "struct,fvg,ob,liq,pd,qml,kz").toLowerCase().split(/[,\s]+/).filter(Boolean));
+const det = (n: string) => SMC_ON && SMC_DET.has(n);
+const SMC_SWING_N = Math.max(1, Math.round(numEnv("SMC_SWING_N", 3)));
+const SMC_ATR_P = Math.max(2, Math.round(numEnv("SMC_ATR_PERIOD", 14)));
+const SMC_FVG_MIN_ATR = numEnv("SMC_FVG_MIN_ATR", 0.3);
+const SMC_EQ_TOL = numEnv("SMC_EQ_TOL_ATR", 0.1);
+const SMC_EQ_LOOK = 100; // candles searched for equal highs / lows
+const SMC_COOLDOWN_MS = numEnv("SMC_COOLDOWN_MIN", 30) * 60_000;
+const SMC_RECENT = numEnv("SMC_RECENT_N", 12); // "recent" for the sweep / CHoCH flags (candles)
+const SMC_CHOCH_WIN = numEnv("SMC_CHOCH_WINDOW", 12); // type A: CHoCH within this many candles of the sweep
+const SMC_RETEST_WIN = numEnv("SMC_RETEST_WINDOW", 24); // type A: retest within this many candles of the CHoCH
+const SMC_SB_LOOK = numEnv("SMC_SB_SWEEP_LOOK", 12); // type C: a sweep this many candles before the window counts too
+const SMC_FILL_N = numEnv("SMC_FILL_CANDLES", 6); // resting limit orders (type C) are dropped after this many unfilled candles
+const SMC_MIN_RR = numEnv("SMC_MIN_RR", 1.5);
+const SMC_BUF = numEnv("SMC_SL_BUF_ATR", 0.1);
+const SMC_QML_Z = numEnv("SMC_QML_ZONE_ATR", 0.15); // QML entry zone = left shoulder level +/- this * ATR
+const SMC_QML_AGE = numEnv("SMC_QML_MAX_AGE", 120);
+const SMC_PD_MID = numEnv("SMC_PD_MID", 0.05); // "mid" = within this of 50% of the swing range
+const SMC_KEEP = Math.max(1, Math.round(numEnv("SMC_KEEP", 10)));
+const SMC_HIST = Math.max(120, Math.round(numEnv("SMC_HIST", 600)));
+const SMC_MAX_RISK = numEnv("SMC_MAX_RISK", MAX_RISK);
+const SMC_SWEEP_LOOK = Math.max(48, SMC_CHOCH_WIN + SMC_RETEST_WIN + SMC_RECENT + 4); // candles scanned for sweeps each time
+const DAY_MS = 86_400_000;
+
+type Win = [number, number]; // minutes of the UTC day, [start, end)
+function parseWins(raw: string | undefined, dflt: Win[]): Win[] {
+  try {
+    const out: Win[] = [];
+    for (const part of (raw ?? "").split(",")) {
+      const m = part.trim().match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+      if (!m) continue;
+      const a = +m[1] * 60 + +m[2], b = +m[3] * 60 + +m[4];
+      if (a >= 0 && a <= 1440 && b >= 0 && b <= 1440 && a !== b) out.push([a, b]);
+    }
+    return out.length ? out : dflt;
+  } catch {
+    return dflt;
+  }
+}
+const KZ_LON = parseWins(Bun.env.SMC_KZ_LONDON ?? "07:00-10:00", [[420, 600]]);
+const KZ_NY = parseWins(Bun.env.SMC_KZ_NY ?? "12:00-15:00", [[720, 900]]);
+const SB_WIN = parseWins(Bun.env.SMC_SB_WINDOWS ?? "08:00-09:00,13:00-14:00", [[480, 540], [780, 840]]);
+const ASIA = parseWins(Bun.env.SMC_ASIA ?? "00:00-07:00", [[0, 420]])[0];
+const minOfDay = (t: number) => Math.floor((((t % DAY_MS) + DAY_MS) % DAY_MS) / 60_000);
+function inWin(t: number, w: Win[]): Win | null {
+  const m = minOfDay(t);
+  for (const x of w) if (x[0] < x[1] ? m >= x[0] && m < x[1] : m >= x[0] || m < x[1]) return x;
+  return null;
+}
+// kill zone of a candle by its OPEN time (UTC): 07:00 candle is London, 10:00 candle is not
+function kzOf(t: number): "none" | "london" | "ny" {
+  return inWin(t, KZ_LON) ? "london" : inWin(t, KZ_NY) ? "ny" : "none";
+}
+
+type Swing = { i: number; p: number; type: "H" | "L" };
+type Ev = { k: number; dir: 1 | -1; kind: "BOS" | "CHOCH"; level: number; sw: number };
+type Fvg = { k3: number; t: number; dir: 1 | -1; lo: number; hi: number; filled: boolean };
+type Ob = { j: number; k: number; dir: 1 | -1; lo: number; hi: number };
+type Pool = { kind: "EQH" | "EQL" | "PDH" | "PDL" | "ASH" | "ASL"; high: boolean; level: number };
+type Sweep = { k: number; t: number; dir: 1 | -1; level: number; kind: Pool["kind"]; wick: number };
+type Qml = { dir: 1 | -1; ia: number; ib: number; ic: number; kb: number; shoulder: number; neck: number; head: number; lo: number; hi: number };
+type SmcCtx = {
+  cs: Candle[]; n: number; t: number; atr: number; px: number;
+  swings: Swing[]; events: Ev[]; trend: number;
+  fvgAll: Fvg[]; fvgs: Fvg[]; obs: Ob[]; pools: Pool[]; sweeps: Sweep[]; qmls: Qml[];
+  range: { lo: number; hi: number } | null; bias15: string; bias1h: string;
+};
+
+function smcLog(where: string, e: unknown) {
+  console.log(`SMC error in ${where} (skipped):`, scrub(e));
+}
+function safe<T>(where: string, fn: () => T, dflt: T): T {
+  try {
+    return fn();
+  } catch (e) {
+    smcLog(where, e);
+    return dflt;
+  }
+}
+
+// 1. ATR: simple mean of the true range over SMC_ATR_P candles (the v8.2 bot has no ATR, this is the one used everywhere in the SMC layer)
+function smcAtrSeries(cs: Candle[], period = SMC_ATR_P): number[] {
+  const tr: number[] = [];
+  const out: number[] = [];
+  for (let i = 0; i < cs.length; i++) {
+    const c = cs[i];
+    const pc = i ? cs[i - 1].c : c.o;
+    tr.push(Math.max(c.h - c.l, Math.abs(c.h - pc), Math.abs(c.l - pc)));
+    const from = Math.max(0, i - period + 1);
+    let s = 0;
+    for (let j = from; j <= i; j++) s += tr[j];
+    out.push(s / (i - from + 1));
+  }
+  return out;
+}
+
+// 2. Swings: fractal pivot, N candles each side. Left side strict, right side non-strict (so a double top gives one pivot per top).
+// A pivot at i is only known N candles later (i <= last - N): no look-ahead.
+function smcSwings(cs: Candle[], N = SMC_SWING_N): Swing[] {
+  const out: Swing[] = [];
+  for (let i = N; i < cs.length - N; i++) {
+    let hi = true, lo = true;
+    for (let j = 1; j <= N; j++) {
+      if (!(cs[i].h > cs[i - j].h) || !(cs[i].h >= cs[i + j].h)) hi = false;
+      if (!(cs[i].l < cs[i - j].l) || !(cs[i].l <= cs[i + j].l)) lo = false;
+    }
+    if (hi) out.push({ i, p: cs[i].h, type: "H" });
+    if (lo) out.push({ i, p: cs[i].l, type: "L" });
+  }
+  return out;
+}
+
+// 3. BOS / CHoCH on closes. Trend starts undecided. A close beyond the last swing in the trend direction = BOS; beyond the last OPPOSING swing = CHoCH
+// (and the trend flips). A swing is used once. sw = index of the swing that was broken.
+function smcStructure(cs: Candle[], sw: Swing[], N = SMC_SWING_N): { events: Ev[]; trend: number } {
+  const events: Ev[] = [];
+  let trend = 0, sp = 0;
+  let lastH: Swing | null = null, lastL: Swing | null = null;
+  for (let k = 0; k < cs.length; k++) {
+    while (sp < sw.length && sw[sp].i <= k - N) {
+      const s = sw[sp++];
+      if (s.type === "H") lastH = s;
+      else lastL = s;
+    }
+    const c = cs[k].c;
+    if (lastH && c > lastH.p) {
+      events.push({ k, dir: 1, kind: trend === -1 ? "CHOCH" : "BOS", level: lastH.p, sw: lastH.i });
+      trend = 1;
+      lastH = null;
+    } else if (lastL && c < lastL.p) {
+      events.push({ k, dir: -1, kind: trend === 1 ? "CHOCH" : "BOS", level: lastL.p, sw: lastL.i });
+      trend = -1;
+      lastL = null;
+    }
+  }
+  return { events, trend };
+}
+
+// 4. FVG: c1.high < c3.low (bullish) or c1.low > c3.high (bearish), size >= SMC_FVG_MIN_ATR * ATR. Filled = a later CLOSE through the whole gap.
+function smcFvgs(cs: Candle[], atr: number[], from = 2): Fvg[] {
+  const out: Fvg[] = [];
+  for (let k = Math.max(2, from); k < cs.length; k++) {
+    const a = cs[k - 2], c3 = cs[k];
+    const min = SMC_FVG_MIN_ATR * atr[k];
+    if (c3.l > a.h && c3.l - a.h >= min) out.push({ k3: k, t: c3.t, dir: 1, lo: a.h, hi: c3.l, filled: false });
+    else if (a.l > c3.h && a.l - c3.h >= min) out.push({ k3: k, t: c3.t, dir: -1, lo: c3.h, hi: a.l, filled: false });
+  }
+  for (const g of out) {
+    for (let q = g.k3 + 1; q < cs.length; q++) {
+      if (g.dir > 0 ? cs[q].c < g.lo : cs[q].c > g.hi) {
+        g.filled = true;
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+// 5. Order block: the last opposite candle before the impulse that produced the BOS / CHoCH. Zone = that candle's range.
+// Impulse origin = the extreme between the broken swing and the break; the OB is the last opposite candle at or before that extreme (max 5 back).
+// Invalid once a later candle CLOSES through the zone.
+function smcObs(cs: Candle[], events: Ev[], from = 0): Ob[] {
+  const out: Ob[] = [];
+  for (const e of events) {
+    if (e.k < from) continue;
+    const up = e.dir > 0;
+    let m = e.sw;
+    for (let q = e.sw; q <= e.k; q++) if (up ? cs[q].l < cs[m].l : cs[q].h > cs[m].h) m = q;
+    let j = -1;
+    for (let q = m; q >= Math.max(0, m - 5); q--) {
+      if (up ? cs[q].c < cs[q].o : cs[q].c > cs[q].o) {
+        j = q;
+        break;
+      }
+    }
+    if (j < 0 || out.some((o) => o.j === j && o.dir === e.dir)) continue;
+    const lo = cs[j].l, hi = cs[j].h;
+    let dead = false;
+    for (let q = j + 1; q < cs.length; q++) {
+      if (up ? cs[q].c < lo : cs[q].c > hi) {
+        dead = true;
+        break;
+      }
+    }
+    if (!dead) out.push({ j, k: e.k, dir: e.dir, lo, hi });
+  }
+  return out;
+}
+
+// 6. Liquidity pools known after candle L: equal highs / lows (swings within SMC_EQ_TOL*ATR that nobody has taken yet), previous UTC day high / low,
+// completed Asia session high / low. A pool disappears once a later wick goes beyond it.
+function smcPoolsAsOf(cs: Candle[], sw: Swing[], atr: number[], L: number): Pool[] {
+  const out: Pool[] = [];
+  if (L < 1 || L >= cs.length) return out;
+  const tol = SMC_EQ_TOL * atr[L];
+  const lo0 = Math.max(0, L - SMC_EQ_LOOK);
+  const live = (s: Swing) => {
+    for (let j = s.i + 1; j <= L; j++) if (s.type === "H" ? cs[j].h > s.p + tol : cs[j].l < s.p - tol) return false;
+    return true;
+  };
+  for (const type of ["H", "L"] as const) {
+    const ss = sw.filter((s) => s.type === type && s.i >= lo0 && s.i <= L - SMC_SWING_N && live(s));
+    for (const s of ss) {
+      const grp = ss.filter((x) => Math.abs(x.p - s.p) <= tol);
+      if (grp.length < 2) continue;
+      const level = type === "H" ? Math.max(...grp.map((x) => x.p)) : Math.min(...grp.map((x) => x.p));
+      if (!out.some((o) => o.high === (type === "H") && o.kind.startsWith("EQ") && Math.abs(o.level - level) <= tol))
+        out.push({ kind: type === "H" ? "EQH" : "EQL", high: type === "H", level });
+    }
+  }
+  const tL = cs[L].t;
+  const D = Math.floor(tL / DAY_MS) * DAY_MS;
+  const range = (a: number, b: number) => {
+    let h = -Infinity, l = Infinity, n = 0;
+    for (let j = 0; j <= L; j++) {
+      const x = cs[j];
+      if (x.t >= a && x.t < b) {
+        n++;
+        if (x.h > h) h = x.h;
+        if (x.l < l) l = x.l;
+      }
+    }
+    return { h, l, n };
+  };
+  const taken = (from: number, high: boolean, lvl: number) => {
+    for (let j = 0; j <= L; j++) if (cs[j].t >= from && (high ? cs[j].h > lvl : cs[j].l < lvl)) return true;
+    return false;
+  };
+  const pd = range(D - DAY_MS, D);
+  if (pd.n >= 100) {
+    if (!taken(D, true, pd.h)) out.push({ kind: "PDH", high: true, level: pd.h });
+    if (!taken(D, false, pd.l)) out.push({ kind: "PDL", high: false, level: pd.l });
+  }
+  let a0 = D + ASIA[0] * 60_000, a1 = D + ASIA[1] * 60_000;
+  if (tL < a1) {
+    a0 -= DAY_MS;
+    a1 -= DAY_MS;
+  } // today's session is still forming: use the last completed one
+  const as = range(a0, a1);
+  if (as.n >= Math.floor(0.6 * ((ASIA[1] - ASIA[0]) / CANDLE_MIN))) {
+    if (!taken(a1, true, as.h)) out.push({ kind: "ASH", high: true, level: as.h });
+    if (!taken(a1, false, as.l)) out.push({ kind: "ASL", high: false, level: as.l });
+  }
+  return out;
+}
+
+// Sweep = wick beyond a pool that existed before the candle AND the candle closes back inside. dir +1: lows swept (bullish), -1: highs swept.
+function smcSweeps(cs: Candle[], sw: Swing[], atr: number[], from: number): Sweep[] {
+  const out: Sweep[] = [];
+  for (let k = Math.max(2, from); k < cs.length; k++) {
+    const c = cs[k];
+    for (const p of smcPoolsAsOf(cs, sw, atr, k - 1)) {
+      if (p.high && c.h > p.level && c.c < p.level) out.push({ k, t: c.t, dir: -1, level: p.level, kind: p.kind, wick: c.h });
+      else if (!p.high && c.l < p.level && c.c > p.level) out.push({ k, t: c.t, dir: 1, level: p.level, kind: p.kind, wick: c.l });
+    }
+  }
+  return out;
+}
+const POOL_NAME: Record<Pool["kind"], string> = { EQH: "equal highs", EQL: "equal lows", PDH: "prev-day high", PDL: "prev-day low", ASH: "Asia high", ASL: "Asia low" };
+
+// 7. Premium / discount: where price sits inside the range of the last swing leg (the most recent confirmed swing and the latest opposite swing that makes a valid range)
+function smcRange(sw: Swing[]): { lo: number; hi: number } | null {
+  if (!sw.length) return null;
+  const s0 = sw[sw.length - 1];
+  for (let i = sw.length - 2; i >= 0; i--) {
+    const s = sw[i];
+    if (s.type !== s0.type && (s0.type === "H" ? s.p < s0.p : s.p > s0.p)) return s0.type === "H" ? { lo: s.p, hi: s0.p } : { lo: s0.p, hi: s.p };
+  }
+  return null;
+}
+function smcZone(range: { lo: number; hi: number } | null, px: number): string {
+  if (!range) return "";
+  const pos = (px - range.lo) / (range.hi - range.lo);
+  return Math.abs(pos - 0.5) <= SMC_PD_MID ? "mid" : pos < 0.5 ? "discount" : "premium";
+}
+
+// 8. QML (quasimodo). Bearish: pivots HH, HL, HH' (head) then a close below the HL. Entry zone = the first HH (left shoulder) +/- SMC_QML_Z*ATR,
+// stop beyond the head. Bullish is the mirror (LL, LH, LL' then a close above the LH, entry at the first LL). Dead if price trades beyond the head.
+function smcQml(cs: Candle[], sw: Swing[], atrNow: number): Qml[] {
+  const zz: Swing[] = [];
+  for (const s of [...sw].sort((a, b) => a.i - b.i || (a.type === "H" ? -1 : 1))) {
+    const last = zz[zz.length - 1];
+    if (last && last.type === s.type) {
+      if (s.type === "H" ? s.p > last.p : s.p < last.p) zz[zz.length - 1] = s;
+    } else zz.push(s);
+  }
+  const out: Qml[] = [];
+  const n = cs.length;
+  const z = SMC_QML_Z * atrNow;
+  for (let t = 0; t + 4 < zz.length; t++) {
+    const [p0, p1, pa, pb, pc] = [zz[t], zz[t + 1], zz[t + 2], zz[t + 3], zz[t + 4]];
+    const bear = p0.type === "H" && pa.p > p0.p && pb.p > p1.p && pc.p > pa.p;
+    const bull = p0.type === "L" && pa.p < p0.p && pb.p < p1.p && pc.p < pa.p;
+    if (!bear && !bull) continue;
+    let kb = -1;
+    for (let k = pc.i + 1; k < n; k++) {
+      if (bear ? cs[k].c < pb.p : cs[k].c > pb.p) {
+        kb = k;
+        break;
+      }
+    }
+    if (kb < 0 || n - 1 - kb > SMC_QML_AGE || kb - pc.i > 60) continue;
+    let dead = false;
+    for (let k = pc.i + 1; k < n; k++) if (bear ? cs[k].h > pc.p : cs[k].l < pc.p) { dead = true; break; }
+    if (dead) continue;
+    out.push({ dir: bear ? -1 : 1, ia: pa.i, ib: pb.i, ic: pc.i, kb, shoulder: pa.p, neck: pb.p, head: pc.p, lo: pa.p - z, hi: pa.p + z });
+  }
+  return out;
+}
+
+// 15m / 1h bias: trend of BOS / CHoCH structure on candles aggregated from the 5m store (only buckets that are complete)
+function smcBias(cs: Candle[], tfMin: number): string {
+  if (cs.length < 10) return "";
+  const ms = tfMin * 60_000;
+  const endT = cs[cs.length - 1].t + CANDLE_MIN * 60_000;
+  const agg: Candle[] = [];
+  for (const c of cs) {
+    const b = Math.floor(c.t / ms) * ms;
+    const last = agg[agg.length - 1];
+    if (last && last.t === b) {
+      last.h = Math.max(last.h, c.h);
+      last.l = Math.min(last.l, c.l);
+      last.c = c.c;
+    } else agg.push({ t: b, o: c.o, h: c.h, l: c.l, c: c.c });
+  }
+  while (agg.length && agg[agg.length - 1].t + ms > endT) agg.pop();
+  if (agg.length < 2 * SMC_SWING_N + 3) return "";
+  const t = smcStructure(agg, smcSwings(agg, SMC_SWING_N), SMC_SWING_N).trend;
+  return t > 0 ? "up" : t < 0 ? "down" : "flat";
+}
+
+// Everything the flags and the new alerts need, computed once per closed candle from cs (last element = the alert candle)
+function smcBuild(cs: Candle[]): SmcCtx {
+  const n = cs.length;
+  const atrA = smcAtrSeries(cs);
+  const atr = atrA[n - 1];
+  const sw = safe("swings", () => smcSwings(cs), [] as Swing[]);
+  const st = det("struct") ? safe("structure", () => smcStructure(cs, sw), { events: [] as Ev[], trend: 0 }) : { events: [] as Ev[], trend: 0 };
+  const from300 = Math.max(2, n - 300);
+  const fvgAll = det("fvg") ? safe("fvg", () => smcFvgs(cs, atrA, from300), [] as Fvg[]) : [];
+  const fvgs = fvgAll.filter((g) => !g.filled).slice(-SMC_KEEP);
+  const obs = det("ob") ? safe("ob", () => smcObs(cs, st.events, Math.max(0, n - 300)).slice(-SMC_KEEP), [] as Ob[]) : [];
+  const pools = det("liq") ? safe("pools", () => smcPoolsAsOf(cs, sw, atrA, n - 1), [] as Pool[]) : [];
+  const sweeps = det("liq") ? safe("sweeps", () => smcSweeps(cs, sw, atrA, n - SMC_SWEEP_LOOK), [] as Sweep[]) : [];
+  const qmls = det("qml") ? safe("qml", () => smcQml(cs, sw, atr), [] as Qml[]) : [];
+  const range = det("pd") ? safe("range", () => smcRange(sw), null) : null;
+  return {
+    cs, n, t: cs[n - 1].t, atr, px: cs[n - 1].c, swings: sw, events: st.events, trend: st.trend,
+    fvgAll, fvgs, obs, pools, sweeps, qmls, range,
+    bias15: safe("bias15", () => smcBias(cs, 15), ""), bias1h: safe("bias1h", () => smcBias(cs, 60), ""),
+  };
+}
+
+// The 7 flags for an alert in direction `side` seen on a candle spanning lo..hi (px = its close). "" = not computed (detector off / error).
+function smcFlagsOf(ctx: SmcCtx, side: "BUY" | "SELL", t: number, lo: number, hi: number, px: number): SmcFlags {
+  const d = side === "BUY" ? 1 : -1;
+  const f: SmcFlags = { in_killzone: "", swept_liq: "", at_ob: "", in_fvg: "", zone: "", choch_recent: "", qml: "" };
+  const recent = (k: number) => ctx.n - 1 - k <= SMC_RECENT;
+  const run = (name: string, fn: () => void) => safe("flag " + name, fn, undefined);
+  if (det("kz")) run("kz", () => (f.in_killzone = kzOf(t)));
+  if (det("liq")) run("sweep", () => (f.swept_liq = ctx.sweeps.some((s) => s.dir === d && recent(s.k)) ? "1" : "0"));
+  if (det("ob")) run("ob", () => (f.at_ob = ctx.obs.some((o) => o.dir === d && o.lo <= hi && o.hi >= lo) ? "1" : "0"));
+  if (det("fvg")) run("fvg", () => (f.in_fvg = ctx.fvgs.some((g) => g.dir === d && g.k3 < ctx.n - 1 && g.lo <= hi && g.hi >= lo) ? "1" : "0"));
+  if (det("pd")) run("pd", () => (f.zone = smcZone(ctx.range, px)));
+  if (det("struct")) run("choch", () => (f.choch_recent = ctx.events.some((e) => e.kind === "CHOCH" && e.dir === d && recent(e.k)) ? "1" : "0"));
+  if (det("qml")) run("qml", () => (f.qml = ctx.qmls.some((q) => q.dir === d && q.lo <= hi && q.hi >= lo) ? "1" : "0"));
+  return f;
+}
+
+let smcLast: SmcCtx | null = null; // context of the latest 5m candle (used for the 1-minute early alerts)
+function smcFlagsForItem(it: TrackItem): SmcFlags | undefined {
+  if (!SMC_ON || !SMC_FLAGS_ON || !smcLast) return undefined;
+  return safe("flags", () => smcFlagsOf(smcLast!, it.side, it.t, it.plan.entry, it.plan.entry, it.plan.entry), undefined);
+}
+
+// "SWEEP+CHoCH | NY KZ | discount | OB": one extra line under an alert. lead = the alert's own label (new types), then the flag parts.
+function smcTag(f: SmcFlags | undefined, lead = ""): string {
+  const parts: string[] = [];
+  if (lead) parts.push(lead);
+  if (f) {
+    const sw = f.swept_liq === "1", ch = f.choch_recent === "1";
+    const sc = sw && ch ? "SWEEP+CHoCH" : sw ? "SWEEP" : ch ? "CHoCH" : "";
+    if (sc && sc !== lead) parts.push(sc);
+    if (f.in_killzone === "london") parts.push("London KZ");
+    else if (f.in_killzone === "ny") parts.push("NY KZ");
+    if (f.zone) parts.push(f.zone);
+    if (f.at_ob === "1") parts.push("OB");
+    if (f.in_fvg === "1") parts.push("FVG");
+    if (f.qml === "1" && lead !== "QML") parts.push("QML");
+  }
+  return parts.join(" | ");
+}
+
+// ---- new alert types -------------------------------------------------------
+// Dedupe: the same zone never alerts twice; each type + direction waits SMC_COOLDOWN_MIN. Both survive restarts (kept in the tracker state file).
+function smcAllowed(type: string, dir: number, key: string, t: number): boolean {
+  const s = trackState.smcSent;
+  return !s.some((x) => x.type === type && x.key === key) && !s.some((x) => x.type === type && x.dir === dir && t - x.t < SMC_COOLDOWN_MS);
+}
+function smcRemember(type: string, dir: number, key: string, t: number) {
+  const s = trackState.smcSent;
+  s.push({ type, dir, t, key });
+  while (s.length && (t - s[0].t > 2 * DAY_MS || s.length > 300)) s.shift();
+}
+
+// Plan: stop given, TP = nearest opposite liquidity pool or 2R, whichever is NEARER; skipped when R:R < SMC_MIN_RR or the risk is too big
+function smcPlan(ctx: SmcCtx, side: "BUY" | "SELL", entry: number, sl: number, trend: number | null): Plan | null {
+  const buy = side === "BUY";
+  const risk = buy ? entry - sl : sl - entry;
+  if (!(risk > 0) || risk > SMC_MAX_RISK) return null;
+  const twoR = buy ? entry + 2 * risk : entry - 2 * risk;
+  const pools = ctx.pools.filter((p) => (buy ? p.high && p.level > entry : !p.high && p.level < entry)).map((p) => p.level);
+  let tp = twoR;
+  if (pools.length) {
+    const near = buy ? Math.min(...pools) : Math.max(...pools);
+    if (Math.abs(near - entry) < Math.abs(twoR - entry)) tp = near;
+  }
+  const rr = Math.abs(tp - entry) / risk;
+  if (rr < SMC_MIN_RR) return null;
+  const px = ctx.px;
+  return { entry, sl, tp, risk, rr, trend: trend === null ? "na" : (buy ? px >= trend : px <= trend) ? "with" : "against" };
+}
+
+type SmcCand = { type: "sweep_choch" | "qml_retest" | "silver_bullet"; label: string; side: "BUY" | "SELL"; pattern: string; desc: string; level: number; plan: Plan; key: string; limit?: boolean };
+
+function smcText(c: Candle, x: SmcCand, trend: number | null, tag: string): string {
+  const p = x.plan;
+  const buy = x.side === "BUY";
+  return (
+    `${buy ? "🟢" : "🔴"} ${x.side} setup ${SYMBOL} 5m, candle ${local(c.t)}\n` +
+    `${x.pattern}\n` +
+    `Entry ~${f1(p.entry)}${x.limit ? " (limit)" : ""} | SL ${f1(p.sl)} (${f1(p.risk)} pts) | TP ${f1(p.tp)} | R:R ${f1(p.rr)}` +
+    (trend === null
+      ? ""
+      : (buy ? c.c >= trend : c.c <= trend)
+        ? `\nTrend: ${buy ? "above" : "below"} EMA${EMA_PERIOD} ${f1(trend)} ✅ with trend`
+        : `\n⚠ Against trend: ${buy ? "below" : "above"} EMA${EMA_PERIOD} ${f1(trend)}`) +
+    (tag ? `\n${tag}` : "")
+  );
+}
+
+// A. SWEEP_CHOCH: sweep inside a kill zone, CHoCH the other way within SMC_CHOCH_WIN candles, entry on the first retest of the FVG / OB that move created
+// (an FVG belongs to the move when its middle candle is at or before the CHoCH candle, so its 3rd candle may close one candle later).
+function smcDetectA(ctx: SmcCtx, trend: number | null): SmcCand | null {
+  if (!det("liq") || !det("struct") || !det("kz")) return null;
+  const { cs, n } = ctx;
+  const k = n - 1, c = cs[k];
+  for (const s of [...ctx.sweeps].sort((a, b) => b.k - a.k)) {
+    const kz = kzOf(s.t);
+    if (kz === "none") continue;
+    const d = s.dir;
+    const ch = ctx.events.filter((e) => e.kind === "CHOCH" && e.dir === d && e.k >= s.k && e.k <= s.k + SMC_CHOCH_WIN).sort((a, b) => a.k - b.k)[0];
+    if (!ch || k <= ch.k || k - ch.k > SMC_RETEST_WIN) continue;
+    const zones: { name: string; lo: number; hi: number; from: number }[] = [];
+    for (const g of ctx.fvgAll) if (g.dir === d && !g.filled && g.k3 >= s.k && g.k3 - 1 <= ch.k && g.k3 < k) zones.push({ name: "FVG", lo: g.lo, hi: g.hi, from: Math.max(g.k3, ch.k) });
+    for (const o of ctx.obs) if (o.dir === d && o.k === ch.k) zones.push({ name: "OB", lo: o.lo, hi: o.hi, from: ch.k });
+    const hit = zones
+      .filter((z) => {
+        for (let q = z.from + 1; q < k; q++) if (d > 0 ? cs[q].l <= z.hi : cs[q].h >= z.lo) return false; // first retest only
+        return d > 0 ? c.l <= z.hi && c.c >= z.lo : c.h >= z.lo && c.c <= z.hi;
+      })
+      .sort((a, b) => (d > 0 ? b.hi - a.hi : a.lo - b.lo))[0];
+    if (!hit) continue;
+    const side = d > 0 ? "BUY" : "SELL";
+    const entry = d > 0 ? hit.hi : hit.lo;
+    const sl = d > 0 ? s.wick - SMC_BUF * ctx.atr : s.wick + SMC_BUF * ctx.atr;
+    const plan = smcPlan(ctx, side, entry, sl, trend);
+    if (!plan) continue;
+    const label = `${kz === "ny" ? "NY" : "London"} KZ`;
+    return {
+      type: "sweep_choch", label: "SWEEP+CHoCH", side, plan, level: (hit.lo + hit.hi) / 2, key: `A|${d}|${hit.name}|${hit.lo.toFixed(2)}-${hit.hi.toFixed(2)}`,
+      pattern: `Sweep + CHoCH: ${POOL_NAME[s.kind]} ${f1(s.level)} swept (${label}), CHoCH ${d > 0 ? "up" : "down"} through ${f1(ch.level)}\nRetest of ${hit.name} ${f1(hit.lo)}-${f1(hit.hi)}`,
+      desc: `Sweep+CHoCH ${POOL_NAME[s.kind]}, ${hit.name} retest ${f1(hit.lo)}-${f1(hit.hi)} | 1h ${ctx.bias1h || "na"}`,
+    };
+  }
+  return null;
+}
+
+// B. QML_RETEST: price comes back to the left-shoulder zone of an active QML (first retest only), stop beyond the head.
+function smcDetectB(ctx: SmcCtx, trend: number | null): SmcCand | null {
+  if (!det("qml")) return null;
+  const { cs, n } = ctx;
+  const k = n - 1, c = cs[k];
+  for (const q of [...ctx.qmls].sort((a, b) => b.kb - a.kb)) {
+    const d = q.dir;
+    if (k <= q.kb) continue;
+    if (cs.slice(q.kb + 1, k).some((x) => (d < 0 ? x.h >= q.lo : x.l <= q.hi))) continue; // already retested
+    const touch = d < 0 ? c.h >= q.lo && c.c <= q.hi && c.c < q.head : c.l <= q.hi && c.c >= q.lo && c.c > q.head;
+    if (!touch) continue;
+    const side = d < 0 ? "SELL" : "BUY";
+    const entry = d < 0 ? q.lo : q.hi;
+    const sl = d < 0 ? q.head + SMC_BUF * ctx.atr : q.head - SMC_BUF * ctx.atr;
+    const plan = smcPlan(ctx, side, entry, sl, trend);
+    if (!plan) continue;
+    return {
+      type: "qml_retest", label: "QML", side, plan, level: q.shoulder, key: `B|${d}|${cs[q.ia].t}`,
+      pattern: `QML retest (${d < 0 ? "bearish" : "bullish"}): left shoulder ${f1(q.shoulder)}, head ${f1(q.head)}, structure broke ${f1(q.neck)}`,
+      desc: `QML ${d < 0 ? "bearish" : "bullish"} retest ${f1(q.shoulder)} head ${f1(q.head)} | 1h ${ctx.bias1h || "na"}`,
+    };
+  }
+  return null;
+}
+
+// C. SILVER_BULLET: inside the 08:00-09:00 / 13:00-14:00 UTC windows, the FIRST fair value gap after a liquidity sweep (gap direction = sweep direction).
+// Entry = the gap's near edge (a resting limit order), stop beyond the gap.
+function smcDetectC(ctx: SmcCtx, trend: number | null): SmcCand | null {
+  if (!det("fvg") || !det("liq") || !det("kz")) return null;
+  const { cs, n } = ctx;
+  const k = n - 1, c = cs[k];
+  const w = inWin(c.t, SB_WIN);
+  if (!w) return null;
+  const winStart = Math.floor(c.t / DAY_MS) * DAY_MS + w[0] * 60_000;
+  for (const g of ctx.fvgAll.filter((x) => x.k3 === k)) {
+    const d = g.dir;
+    const sw = ctx.sweeps.filter((s) => s.dir === d && s.k <= k && (s.t >= winStart || k - s.k <= SMC_SB_LOOK)).sort((a, b) => b.k - a.k)[0];
+    if (!sw) continue;
+    if (ctx.fvgAll.some((x) => x.dir === d && x.k3 >= sw.k && x.k3 < k)) continue; // not the first gap after the sweep
+    const side = d > 0 ? "BUY" : "SELL";
+    const entry = d > 0 ? g.hi : g.lo;
+    const sl = d > 0 ? g.lo - SMC_BUF * ctx.atr : g.hi + SMC_BUF * ctx.atr;
+    const plan = smcPlan(ctx, side, entry, sl, trend);
+    if (!plan) continue;
+    const kz = kzOf(c.t);
+    return {
+      type: "silver_bullet", label: "SILVER BULLET", side, plan, level: (g.lo + g.hi) / 2, limit: true, key: `C|${d}|${g.lo.toFixed(2)}-${g.hi.toFixed(2)}`,
+      pattern: `Silver Bullet (${kz === "ny" ? "NY" : "London"} KZ): ${POOL_NAME[sw.kind]} ${f1(sw.level)} swept, first FVG ${f1(g.lo)}-${f1(g.hi)}`,
+      desc: `Silver Bullet ${POOL_NAME[sw.kind]} swept, FVG ${f1(g.lo)}-${f1(g.hi)} | 1h ${ctx.bias1h || "na"}`,
+    };
+  }
+  return null;
+}
+
+function smcNewAlerts(ctx: SmcCtx, c: Candle, trend: number | null): { text: string; item: TrackItem }[] {
+  const out: { text: string; item: TrackItem }[] = [];
+  const fns: [string, () => SmcCand | null][] = [];
+  if (SMC_TYPES.has("A")) fns.push(["A", () => smcDetectA(ctx, trend)]);
+  if (SMC_TYPES.has("B")) fns.push(["B", () => smcDetectB(ctx, trend)]);
+  if (SMC_TYPES.has("C")) fns.push(["C", () => smcDetectC(ctx, trend)]);
+  for (const [name, fn] of fns) {
+    const x = safe("type " + name, fn, null);
+    if (!x) continue;
+    const dir = x.side === "BUY" ? 1 : -1;
+    if (!smcAllowed(x.type, dir, x.key, c.t)) continue;
+    smcRemember(x.type, dir, x.key, c.t);
+    const flags = SMC_FLAGS_ON ? safe("flags", () => smcFlagsOf(ctx, x.side, c.t, c.l, c.h, c.c), undefined) : undefined;
+    const text = smcText(c, x, trend, smcTag(flags, x.label));
+    out.push({ text, item: { type: x.type, side: x.side, desc: x.desc, level: x.level, plan: x.plan, t: c.t, flags, limit: x.limit } });
+  }
+  return out;
+}
+
+// ---- rolling candle store + the one hook called from handleCandle ------------
+let smcStore: Candle[] = [];
+function smcMerge(add: Candle[]) {
+  const m = new Map<number, Candle>(smcStore.map((x) => [x.t, x]));
+  for (const x of add) m.set(x.t, x);
+  smcStore = [...m.values()].sort((a, b) => a.t - b.t).slice(-1500);
+}
+async function smcInit() {
+  if (!SMC_ON) return;
+  try {
+    smcMerge(await fetchClosed(SMC_HIST));
+    console.log(`SMC history: ${smcStore.length} candles`);
+  } catch (e) {
+    console.log("SMC history fetch failed, building it from live candles:", scrub(e));
+  }
+}
+function smcStatusText(): string {
+  if (!SMC_ON) return "SMC: off";
+  return `SMC: on (flags ${SMC_FLAGS_ON ? "on" : "off"}, types ${[...SMC_TYPES].join(",") || "none"})`;
+}
+
+function smcMsgSide(m: string): "BUY" | "SELL" | null {
+  return m.startsWith("🟢 BUY") || m.startsWith("⬆") ? "BUY" : m.startsWith("🔴 SELL") || m.startsWith("⬇") ? "SELL" : null;
+}
+
+// Called once per new closed 5m candle with the messages evaluate() produced. Returns the same messages (a tag line appended to each) plus any new-type alerts;
+// pushes the matching tracker items into `track`. On any error the original messages come back untouched.
+function smcOnCandle(candles: Candle[], i: number, msgs: string[], track: TrackItem[]): string[] {
+  if (!SMC_ON) return msgs;
+  try {
+    const c = candles[i];
+    smcMerge(candles.slice(0, i + 1));
+    const cs = smcStore.filter((x) => x.t <= c.t);
+    if (!cs.length || cs[cs.length - 1].t !== c.t || cs.length < 20) return msgs;
+    const ctx = smcBuild(cs);
+    smcLast = ctx;
+    const trend = ema(candles.slice(0, i + 1), EMA_PERIOD);
+    let out = msgs;
+    if (SMC_FLAGS_ON) {
+      for (const it of track) it.flags = safe("flags", () => smcFlagsOf(ctx, it.side, c.t, c.l, c.h, c.c), undefined);
+      out = msgs.map((m) => {
+        const side = smcMsgSide(m);
+        if (!side) return m;
+        const tag = smcTag(safe("flags", () => smcFlagsOf(ctx, side, c.t, c.l, c.h, c.c), undefined));
+        return tag ? `${m}\n${tag}` : m;
+      });
+    }
+    const extra = smcNewAlerts(ctx, c, trend);
+    for (const x of extra) {
+      out = [...out, x.text];
+      track.push(x.item);
+    }
+    console.log(`SMC ${local(c.t)} kz=${kzOf(c.t)} atr=${f1(ctx.atr)} zone=${smcZone(ctx.range, c.c) || "-"} bias15=${ctx.bias15 || "-"} bias1h=${ctx.bias1h || "-"} fvg=${ctx.fvgs.length} ob=${ctx.obs.length} pools=${ctx.pools.length} sweeps=${ctx.sweeps.length} qml=${ctx.qmls.length} new=${extra.length}`);
+    return out;
+  } catch (e) {
+    smcLog("onCandle", e);
+    return msgs;
+  }
+}
+
+// ---- scorecard additions (appended below the v8.2 scorecard, which is unchanged) ----
+const smcAcc = (rows: string[][]) => {
+  const s = stat(rows);
+  return s.n ? `${s.n} | ${Math.round((100 * s.w) / s.n)}% | ${sg(s.r / s.n)}R | ${sg(s.r)}R` : "0";
+};
+function smcSummaryText(all: string[][], rows: string[][]): string {
+  if (!SMC_ON) return "";
+  try {
+    const types: [string, string][] = [["sweep_choch", "SWEEP_CHOCH"], ["qml_retest", "QML_RETEST"], ["silver_bullet", "SILVER_BULLET"]];
+    const hasFlags = all.some((r) => r.slice(22).some((x) => x !== undefined && x !== ""));
+    const hasTypes = all.some((r) => types.some(([k]) => r[2] === k));
+    if (!hasFlags && !hasTypes) return "";
+    const out: string[] = ["", "🧠 SMC scorecard (n | win | avg net R | total R)"];
+    out.push(`New types today: ${types.map(([k, l]) => `${l} ${fmtStat(stat(rows.filter((r) => r[2] === k)))}`).join(" | ")}`);
+    out.push("New types, all time:");
+    for (const [k, l] of types) out.push(`  ${l}: ${smcAcc(all.filter((r) => r[2] === k))}`);
+    if (hasFlags) {
+      out.push("Flags, all time (alerts with flags only):");
+      const col = (i: number, v: string) => all.filter((r) => r[i] === v);
+      for (const [i, name] of [[23, "swept_liq"], [24, "at_ob"], [25, "in_fvg"], [27, "choch_recent"], [28, "qml"]] as [number, string][])
+        out.push(`  ${name}: with ${smcAcc(col(i, "1"))} || without ${smcAcc(col(i, "0"))}`);
+      out.push(`  in_killzone: london ${smcAcc(col(22, "london"))} || ny ${smcAcc(col(22, "ny"))} || none ${smcAcc(col(22, "none"))}`);
+      out.push(`  zone: discount ${smcAcc(col(26, "discount"))} || premium ${smcAcc(col(26, "premium"))} || mid ${smcAcc(col(26, "mid"))}`);
+    }
+    return out.join("\n");
+  } catch (e) {
+    smcLog("scorecard", e);
+    return "";
+  }
+}
+
+// One new closed candle: follow earlier alerts with it first, then look for new alerts and start following them. Returns the alert texts.
+async function handleCandle(candles: Candle[], i: number, levels: number[], manual: number[]): Promise<string[]> {
+  const c = candles[i];
+  console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`); // reference only, never sent to Telegram
+  const done = trackResolve(c);
+  const track: TrackItem[] = [];
+  let msgs = evaluate(candles.slice(0, i + 1), levels, manual, sentState, track);
+  msgs = smcOnCandle(candles, i, msgs, track); // v8.3: flags + tag line on existing alerts, new alert types. Never throws.
+  trackAdd(track, c.t + CANDLE_MIN * 60_000);
+  if (TRACK_NOTIFY) for (const d of done) await notify(resultText(d), false);
+  return msgs;
+}
+
+let allLevels: number[] = []; // manual + auto levels from the last 5m poll (targets for early alerts)
+let last5Trend: number | null = null;
+let last5Close = 0; // latest price seen by either loop (gates the 1m polling)
+let earlyStarted = false;
+let earlyUsed = 0;
+let earlyDay = "";
+let earlyCapNotified = false;
+const earlySent = new Map<string, number>();
+
+// Every minute while price is near one of your levels (and the feed is Exness): check the last closed 1m candle for a level break
+async function earlyLoop() {
+  if (!EARLY_ON || !MA_TOKEN || !MA_ACCOUNT || earlyStarted) return;
+  earlyStarted = true;
+  for (;;) {
+    await sleep((60 - ((Date.now() / 1000) % 60) + 15) * 1000);
+    try {
+      if (source !== "Exness (MetaApi)" || !last5Close) continue;
+      const manual = loadLevels();
+      if (!manual.some((L) => Math.abs(last5Close - L) <= EARLY_NEAR)) continue;
+      const day = new Date().toISOString().slice(0, 10);
+      if (day !== earlyDay) {
+        earlyDay = day;
+        earlyUsed = 0;
+        earlyCapNotified = false;
+      }
+      if (earlyUsed >= EARLY_MAX_PER_DAY) {
+        if (!earlyCapNotified) {
+          earlyCapNotified = true;
+          await notify(`⏸ Early 1m alerts paused for today: the daily cap of ${EARLY_MAX_PER_DAY} 1-minute checks is reached. 5m alerts continue. Resets at 00:00 UTC (04:00 Dubai). Raise EARLY_MAX_PER_DAY on Railway to allow more.`, false);
+        }
+        continue;
+      }
+      earlyUsed++;
+      const rows = (await fetchMetaApi(60, "1m")).filter((x) => x.t + 60_000 <= Date.now());
+      if (rows.length < 3) continue;
+      last5Close = rows[rows.length - 1].c;
+      for (const e of earlyBreaks(rows, manual)) {
+        const key = `${e.L}|${e.dir}`;
+        if (Date.now() - (earlySent.get(key) ?? 0) < EARLY_COOLDOWN_MIN * 60_000) continue;
+        earlySent.set(key, Date.now());
+        const card = breakCard("1m", e.dir, e.L, e.c, allLevels.length ? allLevels : manual, last5Trend);
+        await notify(card.text);
+        const ep = card.plan;
+        if (ep) {
+          const step = CANDLE_MIN * 60_000;
+          trackAdd([{ type: "early1m", side: e.dir > 0 ? "BUY" : "SELL", desc: `1m close ${e.dir > 0 ? "above" : "below"} ${f1(e.L)}`, level: e.L, plan: ep, t: e.c.t }], Math.ceil((e.c.t + 60_000) / step) * step);
+        }
+      }
+    } catch (e) {
+      console.log("Early check failed:", scrub(e));
+      await sleep(120_000);
+    }
+  }
+}
+
+async function main() {
+  const missing = ["TWELVEDATA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"].filter((k) => !Bun.env[k]);
+  if (missing.length) {
+    console.log(`Waiting: set these variables on the service, then it redeploys: ${missing.join(", ")}`);
+    await sleep(24 * 3600_000);
+    return;
+  }
+  let candles: Candle[] = [];
+  for (;;) {
+    try {
+      candles = await fetchClosed();
+      break;
+    } catch (e) {
+      console.log("Start fetch failed, retrying in 60s:", scrub(e));
+      await sleep(60_000);
+    }
+  }
+  let lastT = candles[candles.length - 1].t;
+  last5Close = candles[candles.length - 1].c;
+  last5Trend = ema(candles, EMA_PERIOD);
+  const manual0 = loadLevels();
+  sentState.length = 0;
+  sentState.push(...replaySent(candles, [...manual0, ...autoLevels(candles, manual0)].sort((a, b) => a - b), manual0)); // seed the cooldown memory
+  trackLoad();
+  await smcInit(); // v8.3: one larger history fetch for the SMC store (previous-day / Asia levels need > 1 day)
+  for (const c of candles) trackResolve(c); // alerts left open by a restart are followed with the candles fetched now
+  for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
+  await notify(`Bot v9.0 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  void earlyLoop();
+  let fails = 0;
+  let quiet = 0;
+  for (;;) {
+    await sleepToNextClose();
+    try {
+      candles = await fetchClosed();
+      fails = 0;
+    } catch (e) {
+      fails++;
+      console.log("Data error:", scrub(e));
+      if (fails === 3) await notify("⚠ Bot can't fetch data (3 failures in a row). Check the Twelve Data key/limits.", false);
+      continue;
+    }
+    last5Close = candles[candles.length - 1].c;
+    last5Trend = ema(candles, EMA_PERIOD);
+    const manual = loadLevels();
+    const levels = [...manual, ...autoLevels(candles, manual)].sort((a, b) => a - b);
+    allLevels = levels;
+    for (let i = 0; i < candles.length; i++) {
+      const c = candles[i];
+      if (c.t > lastT) {
+        const msgs = await handleCandle(candles, i, levels, manual);
+        if (msgs.length) {
+          await notify(msgs.join("\n\n──────────\n\n"));
+          quiet = 0;
+        } else if (STATUS_EVERY) {
+          quiet++;
+          if (quiet >= STATUS_EVERY) {
+            await notify(statusText(c, levels), false);
+            quiet = 0;
+          }
+        }
+        const htf = await htfAlert(c.t + CANDLE_MIN * 60_000);
+        if (htf) await notify(htf);
+        lastT = c.t;
+      }
+    }
+    await trackSummary();
+  }
+}
+
+export { htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+
+if (import.meta.main) {
+  for (;;) {
+    try {
+      await main();
+    } catch (e) {
+      console.log("Crash, restarting in 30s:", scrub(e));
+      await sleep(30_000);
+    }
+  }
+}
