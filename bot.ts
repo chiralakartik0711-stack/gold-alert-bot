@@ -17,6 +17,7 @@
 // v8.7: candle-close alerts for 1-hour, 4-hour and daily candles with Open / High / Low / Close (daily also shows the new day's opening price). HTF_ALERTS=0 turns them off, HTF_FRAMES="1h,4h,1d".
 // v8.8: level-break alerts (5m ⬆/⬇ and early ⚡ 1m) use the same clean card as BUY / SELL: what happened, trade idea, score, trend note, bold numbers. Score is logged for them too.
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
+// v9.1: market-hours guard (no candles, status or alerts while gold is closed over the weekend; status line only for the newest candle).
 // v9.0: SMC / ICT / QML layer, additive only. Existing alerts, their logic and their text are unchanged.
 //       (a) 7 FLAGS on every alert, appended to the END of alert_log.csv (in_killzone, swept_liq, at_ob, in_fvg, zone, choch_recent, qml);
 //           an existing v8.2 CSV is migrated automatically (old rows keep blanks, backup alert_log.csv.v82.bak)
@@ -124,17 +125,47 @@ function local(t: number): string {
   return new Date(t + LOCAL_UTC_OFFSET * 3600_000).toISOString().slice(11, 16);
 }
 
+// v9.1 market-hours guard: gold trades Sunday 17:00 -> Friday 17:00 New York time (22:00 UTC in winter, 21:00 UTC in summer; Intl handles the DST switch).
+// While it is shut, Twelve Data still returns flat, fake-looking candles, so every candle that OPENED while the market was closed is dropped at the feed.
+// MARKET_HOURS_GUARD=0 turns it off. MARKET_CLOSE_NY_HOUR / MARKET_OPEN_NY_HOUR (default 17 / 17) move the Friday close / Sunday open if Exness differs.
+const MKT_GUARD = (Bun.env.MARKET_HOURS_GUARD ?? "1") !== "0";
+const MKT_CLOSE_H = Number(Bun.env.MARKET_CLOSE_NY_HOUR ?? "17");
+const MKT_OPEN_H = Number(Bun.env.MARKET_OPEN_NY_HOUR ?? "17");
+const nyFmt = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short", hour: "numeric", hourCycle: "h23" });
+function marketClosedAt(t: number): boolean {
+  if (!MKT_GUARD) return false;
+  const p = nyFmt.formatToParts(new Date(t));
+  const wd = p.find((x) => x.type === "weekday")?.value;
+  const h = Number(p.find((x) => x.type === "hour")?.value);
+  return wd === "Sat" || (wd === "Fri" && h >= MKT_CLOSE_H) || (wd === "Sun" && h < MKT_OPEN_H);
+}
+const openOnly = (rows: Candle[]): Candle[] => (MKT_GUARD ? rows.filter((x) => !marketClosedAt(x.t)) : rows);
+// How many 5m slots back from now must be requested to get n candles that were OPEN (a weekend is 576 closed slots).
+function slotsFor(n: number, now = Date.now()): number {
+  if (!MKT_GUARD) return n;
+  const step = CANDLE_MIN * 60_000;
+  let t = Math.floor(now / step) * step - step;
+  let open = 0;
+  let slots = 0;
+  while (open < n && slots < 4000) {
+    if (!marketClosedAt(t)) open++;
+    t -= step;
+    slots++;
+  }
+  return slots + 2;
+}
+
 async function fetchTwelve(n: number, interval = INTERVAL): Promise<Candle[]> {
   const url =
     `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(SYMBOL)}` +
-    `&interval=${interval}&outputsize=${n}&timezone=UTC&apikey=${API_KEY}`;
+    `&interval=${interval}&outputsize=${Math.min(n, 5000)}&timezone=UTC&apikey=${API_KEY}`;
   const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
   const j: any = await r.json();
   if (j.status === "error" || !j.values) throw new Error(j.message ?? "bad response from Twelve Data");
-  return [...j.values].reverse().map((v: any) => ({
+  return openOnly([...j.values].reverse().map((v: any) => ({
     t: Date.parse(v.datetime.replace(" ", "T") + "Z"),
     o: +v.open, h: +v.high, l: +v.low, c: +v.close,
-  }));
+  })));
 }
 
 let maSymbol = ""; // gold symbol that worked on the Exness account
@@ -145,7 +176,7 @@ async function fetchMetaApi(n: number, tf = "5m"): Promise<Candle[]> {
   const base = `https://mt-market-data-client-api-v1.${MA_REGION}.agiliumtrade.ai/users/current/accounts/${MA_ACCOUNT}/historical-market-data/symbols`;
   let err = "no symbol worked";
   for (const sym of maSymbol ? [maSymbol] : MA_SYMBOLS) {
-    const r = await fetch(`${base}/${encodeURIComponent(sym)}/timeframes/${tf}/candles?limit=${n}`, {
+    const r = await fetch(`${base}/${encodeURIComponent(sym)}/timeframes/${tf}/candles?limit=${Math.min(n, 1000)}`, {
       headers: { "auth-token": MA_TOKEN, Accept: "application/json" },
       signal: AbortSignal.timeout(20000),
     });
@@ -163,7 +194,7 @@ async function fetchMetaApi(n: number, tf = "5m"): Promise<Candle[]> {
       continue;
     }
     maSymbol = sym;
-    return rows;
+    return openOnly(rows);
   }
   throw new Error(err);
 }
@@ -177,9 +208,10 @@ function setSource(name: string) {
 
 async function fetchClosed(n = 120): Promise<Candle[]> {
   let rows: Candle[] | null = null;
+  const want = slotsFor(n); // over the weekend more slots are requested so n real (open-market) candles still come back
   if (MA_TOKEN && MA_ACCOUNT && Date.now() >= maRetryAt) {
     try {
-      rows = await fetchMetaApi(n);
+      rows = await fetchMetaApi(want);
       setSource("Exness (MetaApi)");
     } catch (e) {
       maRetryAt = Date.now() + 600_000;
@@ -187,11 +219,11 @@ async function fetchClosed(n = 120): Promise<Candle[]> {
     }
   }
   if (!rows) {
-    rows = await fetchTwelve(n);
+    rows = await fetchTwelve(want);
     setSource("Twelve Data");
   }
   const now = Date.now();
-  return rows.filter((x) => x.t + CANDLE_MIN * 60_000 <= now);
+  return rows.filter((x) => x.t + CANDLE_MIN * 60_000 <= now).slice(-n);
 }
 
 function patterns(c: Candle, p: Candle, prior: Candle[]): [string[], string[]] {
@@ -710,10 +742,11 @@ function htfText(f: Htf, c: Candle, nextOpen: number | null, src: string): strin
 }
 
 // closeT = the moment a 5m candle just closed. Returns the message for every frame that closes at that moment (or null).
-async function htfAlert(closeT: number, now = Date.now()): Promise<string | null> {
+async function htfAlert(closeT: number, now = Date.now(), onlyTf?: string): Promise<string | null> {
   if (!HTF_ON || now - closeT > 15 * 60_000) return null; // skip old boundaries (e.g. after an outage)
   const parts: string[] = [];
   for (const f of HTF_USE) {
+    if (onlyTf && f.tf !== onlyTf) continue;
     if (closeT % f.ms !== 0) continue;
     try {
       let c: Candle | undefined;
@@ -1770,6 +1803,7 @@ async function earlyLoop() {
     await sleep((60 - ((Date.now() / 1000) % 60) + 15) * 1000);
     try {
       if (source !== "Exness (MetaApi)" || !last5Close) continue;
+      if (marketClosedAt(Date.now() - 60_000)) continue; // gold is shut: no 1-minute polling (saves MetaApi credits)
       const manual = loadLevels();
       if (!manual.some((L) => Math.abs(last5Close - L) <= EARLY_NEAR)) continue;
       const day = new Date().toISOString().slice(0, 10);
@@ -1819,6 +1853,7 @@ async function main() {
   for (;;) {
     try {
       candles = await fetchClosed();
+      if (!candles.length) throw new Error("no open-market candles returned");
       break;
     } catch (e) {
       console.log("Start fetch failed, retrying in 60s:", scrub(e));
@@ -1835,14 +1870,32 @@ async function main() {
   await smcInit(); // v8.3: one larger history fetch for the SMC store (previous-day / Asia levels need > 1 day)
   for (const c of candles) trackResolve(c); // alerts left open by a restart are followed with the candles fetched now
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
-  await notify(`Bot v9.0 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.1 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   void earlyLoop();
   let fails = 0;
   let quiet = 0;
+  let dayFired = 0;
+  const step = CANDLE_MIN * 60_000;
   for (;;) {
     await sleepToNextClose();
+    // v9.1: market shut (the 5m candle that just closed opened in the weekend break) -> no fetching, no status, no alerts.
+    // The one exception is Friday's DAILY candle-close message at 00:00 UTC Saturday, which is real data.
+    const justClosedOpen = Math.floor(Date.now() / step) * step - step;
+    if (marketClosedAt(justClosedOpen)) {
+      const dayT = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+      if (dayT > dayFired) {
+        dayFired = dayT;
+        if (!marketClosedAt(dayT - 86_400_000 + 1)) {
+          const m = await htfAlert(dayT, Date.now(), "1d").catch(() => null);
+          if (m) await notify(m);
+        }
+      }
+      await trackSummary();
+      continue;
+    }
     try {
       candles = await fetchClosed();
+      if (!candles.length) continue;
       fails = 0;
     } catch (e) {
       fails++;
@@ -1862,7 +1915,7 @@ async function main() {
         if (msgs.length) {
           await notify(msgs.join("\n\n──────────\n\n"));
           quiet = 0;
-        } else if (STATUS_EVERY) {
+        } else if (STATUS_EVERY && i === candles.length - 1) { // v9.1: status line only for the newest candle (no flood after an outage)
           quiet++;
           if (quiet >= STATUS_EVERY) {
             await notify(statusText(c, levels), false);
@@ -1878,7 +1931,7 @@ async function main() {
   }
 }
 
-export { htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+export { marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
 
 if (import.meta.main) {
   for (;;) {
