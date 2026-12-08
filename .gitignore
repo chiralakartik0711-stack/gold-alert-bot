@@ -1,3 +1,4 @@
 node_modules
 alert_log.csv*
 *.bak
+alert_log_blocked.csv*

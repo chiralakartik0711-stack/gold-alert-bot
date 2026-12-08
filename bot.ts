@@ -17,6 +17,12 @@
 // v8.7: candle-close alerts for 1-hour, 4-hour and daily candles with Open / High / Low / Close (daily also shows the new day's opening price). HTF_ALERTS=0 turns them off, HTF_FRAMES="1h,4h,1d".
 // v8.8: level-break alerts (5m ⬆/⬇ and early ⚡ 1m) use the same clean card as BUY / SELL: what happened, trade idea, score, trend note, bold numbers. Score is logged for them too.
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
+// v9.2: trade gate (GATE_ON=0 turns it off = exactly v9.1). Applies to every alert that carries a trade plan:
+//       (1) a 5m break that confirms an open ⚡ early 1m alert on the same level + side is sent as a short "CONFIRMED, same trade" note, not a new trade;
+//       (2) same side already open: the alert is sent with an "add-on, skip it if you don't want more risk" note (GATE_SAME_SIDE=1 blocks it instead);
+//       (3) no opposite-side alert while a trade is open, unless it is a reversal type (GATE_REVERSAL_TYPES, default sweep_choch,qml_retest,double);
+//       (4) a level is locked for GATE_LOCK_CANDLES=6 five-minute candles after a trade on it hits its stop (reversal types exempt).
+//       Blocked alerts are not sent but are still followed to TP/SL in alert_log_blocked.csv, so the scorecard shows whether the gate helps.
 // v9.1: market-hours guard (no candles, status or alerts while gold is closed over the weekend; status line only for the newest candle).
 // v9.0: SMC / ICT / QML layer, additive only. Existing alerts, their logic and their text are unchanged.
 //       (a) 7 FLAGS on every alert, appended to the END of alert_log.csv (in_killzone, swept_liq, at_ob, in_fvg, zone, choch_recent, qml);
@@ -542,7 +548,8 @@ function findDouble(candles: Candle[], side: "BUY" | "SELL"): Dbl | null {
 type Setup = { side: "BUY" | "SELL"; level: number; text: string; plan?: Plan; desc?: string };
 
 // Setups and level breaks seen on the last candle, before the cooldown is applied
-function rawSetups(candles: Candle[], levels: number[], manual: number[]): { setups: Setup[]; breaks: string[]; breakItems: TrackItem[] } {
+type RawSetups = { setups: Setup[]; breaks: string[]; breakItems: TrackItem[]; breakPairs: { text: string; item: TrackItem | null }[] };
+function rawSetups(candles: Candle[], levels: number[], manual: number[]): RawSetups {
   const c = candles[candles.length - 1];
   const p = candles[candles.length - 2];
   const prior = candles.slice(Math.max(0, candles.length - 1 - LOOKBACK), candles.length - 1);
@@ -552,9 +559,11 @@ function rawSetups(candles: Candle[], levels: number[], manual: number[]): { set
   const trend = ema(candles, EMA_PERIOD);
   const bx = breakAlerts(candles, manual, levels, trend);
   const breaks = bx.map((b) => b.text);
-  const breakItems: TrackItem[] = bx.flatMap((b) =>
-    b.plan ? [{ type: "break5m" as const, side: b.dir > 0 ? ("BUY" as const) : ("SELL" as const), desc: `5m close ${b.dir > 0 ? "above" : "below"} ${f1(b.L)}`, level: b.L, plan: b.plan, t: c.t }] : [],
-  );
+  const breakPairs = bx.map((b) => ({
+    text: b.text,
+    item: b.plan ? ({ type: "break5m", side: b.dir > 0 ? "BUY" : "SELL", desc: `5m close ${b.dir > 0 ? "above" : "below"} ${f1(b.L)}`, level: b.L, plan: b.plan, t: c.t } as TrackItem) : null,
+  }));
+  const breakItems: TrackItem[] = breakPairs.flatMap((x) => (x.item ? [x.item] : []));
   const dTop = findDouble(candles, "SELL");
   const dBot = findDouble(candles, "BUY");
   const brokeUp = bx.some((b) => b.dir > 0);
@@ -602,9 +611,9 @@ function rawSetups(candles: Candle[], levels: number[], manual: number[]): { set
     const keep = c.c >= trend ? "BUY" : "SELL";
     const kept = setups.find((x) => x.side === keep)!;
     kept.text += `\n\nℹ A ${keep === "BUY" ? "SELL" : "BUY"} signal on this candle was skipped (against the trend)`;
-    return { setups: [kept], breaks, breakItems };
+    return { setups: [kept], breaks, breakItems, breakPairs };
   }
-  return { setups, breaks, breakItems };
+  return { setups, breaks, breakItems, breakPairs };
 }
 
 // A setup alert that was really sent: candle time, side, level. The cooldown remembers these.
@@ -632,7 +641,8 @@ function replaySent(candles: Candle[], levels: number[], manual: number[]): Sent
 // levels = every level used for patterns / targets; manual = your own levels (the only ones that get "5m CLOSE" alerts)
 // state = the cooldown memory (pass sentState). Without it the old stateless re-simulation is used.
 // track = optional collector: gets the structured plan of every alert returned (for the alert tracker)
-function evaluate(candles: Candle[], levels: number[], manual: number[] = levels, state?: SentSetup[], track?: TrackItem[]): string[] {
+// blocked = v9.2 trade gate collector: when given (live path), alerts the gate stops are moved there instead of being returned / tracked
+function evaluate(candles: Candle[], levels: number[], manual: number[] = levels, state?: SentSetup[], track?: TrackItem[], blocked?: TrackItem[]): string[] {
   const n = candles.length;
   if (n < 3) return [];
   if (state) {
@@ -641,19 +651,56 @@ function evaluate(candles: Candle[], levels: number[], manual: number[] = levels
     const kept = raw.setups.filter((s) => !onCooldown(state, t, s));
     for (const s of kept) state.push({ t, side: s.side, level: s.level });
     while (state.length && t - state[0].t > 4 * COOLDOWN_MS) state.shift(); // forget old entries
-    if (track) addTrackItems(track, kept, raw.breakItems, t);
-    return [...kept.map((x) => x.text), ...raw.breaks];
+    if (!track || !blocked) {
+      if (track) addTrackItems(track, kept, raw.breakItems, t);
+      return [...kept.map((x) => x.text), ...raw.breaks];
+    }
+    // v9.2 trade gate: setups first, then level breaks (same order as before)
+    const out: string[] = [];
+    for (const s of kept) {
+      if (!s.plan) {
+        out.push(s.text);
+        continue;
+      }
+      const it: TrackItem = { type: "setup", side: s.side, desc: s.desc ?? "", level: s.level, plan: s.plan, t };
+      const g = gateCheck(it, track);
+      if (g.verdict === "block") {
+        gateBlock(it, g, blocked);
+        continue;
+      }
+      out.push(withNote(s.text, g));
+      track.push(it);
+    }
+    for (const b of raw.breakPairs) {
+      if (!b.item) {
+        out.push(b.text); // no trade idea (stop too far): information only, never gated
+        continue;
+      }
+      const g = gateCheck(b.item, track);
+      if (g.verdict === "confirm") {
+        console.log(`GATE MERGE ${b.item.type} ${b.item.side} ${f1(b.item.level)} confirms ${g.early.id} (no new trade)`);
+        out.push(confirmText(b.item, g.early));
+        continue;
+      }
+      if (g.verdict === "block") {
+        gateBlock(b.item, g, blocked);
+        continue;
+      }
+      out.push(withNote(b.text, g));
+      track.push(b.item);
+    }
+    return out;
   }
   // replay the recent candles so the same side + level isn't repeated within COOLDOWN_N candles
   const sent: { k: number; s: Setup }[] = [];
-  let cur: { setups: Setup[]; breaks: string[]; breakItems: TrackItem[] } = { setups: [], breaks: [], breakItems: [] };
+  let cur: RawSetups = { setups: [], breaks: [], breakItems: [], breakPairs: [] };
   for (let k = Math.max(2, n - 1 - 2 * COOLDOWN_N); k < n; k++) {
     const raw = rawSetups(candles.slice(0, k + 1), levels, manual);
     const kept = raw.setups.filter(
       (s) => !sent.some((x) => k - x.k <= COOLDOWN_N && x.s.side === s.side && Math.abs(x.s.level - s.level) <= SAME_LEVEL),
     );
     for (const s of kept) sent.push({ k, s });
-    cur = { setups: kept, breaks: raw.breaks, breakItems: raw.breakItems };
+    cur = { setups: kept, breaks: raw.breaks, breakItems: raw.breakItems, breakPairs: raw.breakPairs };
   }
   if (track) addTrackItems(track, cur.setups, cur.breakItems, candles[n - 1].t);
   return [...cur.setups.map((x) => x.text), ...cur.breaks];
@@ -816,7 +863,8 @@ type Plan = { entry: number; sl: number; tp: number; risk: number; rr: number; t
 type SmcFlags = { in_killzone: string; swept_liq: string; at_ob: string; in_fvg: string; zone: string; choch_recent: string; qml: string };
 type SmcSent = { type: string; dir: number; t: number; key: string };
 // limit = the plan's entry is a resting limit order: the tracker waits for a fill (SMC_FILL_CANDLES) before following SL/TP (v9.0, silver bullet only)
-type TrackItem = { type: "setup" | "break5m" | "early1m" | "sweep_choch" | "qml_retest" | "silver_bullet"; side: "BUY" | "SELL"; desc: string; level: number; plan: Plan; t: number; flags?: SmcFlags; limit?: boolean };
+// shadow = blocked by the v9.2 trade gate: not sent, followed only for alert_log_blocked.csv
+type TrackItem = { type: "setup" | "break5m" | "early1m" | "sweep_choch" | "qml_retest" | "silver_bullet"; side: "BUY" | "SELL"; desc: string; level: number; plan: Plan; t: number; flags?: SmcFlags; limit?: boolean; shadow?: boolean };
 type Tracked = TrackItem & { id: string; from: number; chop: number; last: number; n: number; mfe: number; mae: number; filled?: boolean; pend?: number; pendLast?: number };
 type Done = { a: Tracked; result: "TP" | "SL" | "SL_both" | "TIMEOUT"; exit: number; gross: number; net: number; t: number };
 
@@ -825,7 +873,72 @@ const OLD_HEAD21 = OLD_HEAD.replace(",score", ""); // v8.2-v8.4 header (21 colum
 const FLAG_COLS = ["in_killzone", "swept_liq", "at_ob", "in_fvg", "zone", "choch_recent", "qml"]; // v9.0: appended at the END
 const TRACK_HEAD = OLD_HEAD + "," + FLAG_COLS.join(",");
 const trackOpen: Tracked[] = [];
-const trackState = { seq: 0, since: 0, lastSummaryAt: 0, recent: [] as { L: number; dir: number; t: number }[], smcSent: [] as SmcSent[] };
+const trackState = { seq: 0, since: 0, lastSummaryAt: 0, recent: [] as { L: number; dir: number; t: number }[], smcSent: [] as SmcSent[], locks: [] as { L: number; until: number }[] };
+
+// ---- v9.2 trade gate ----
+const GATE_ON = (Bun.env.GATE_ON ?? "1") !== "0" && TRACK_ON; // needs the tracker: it is what knows which trades are open
+const GATE_LOCK_N = Math.max(0, Number(Bun.env.GATE_LOCK_CANDLES ?? "6") || 0); // candles a level stays locked after a stop-out on it (0 = off)
+const GATE_SAME_SIDE = (Bun.env.GATE_SAME_SIDE ?? "0") === "1"; // rule (2): 1 = one open trade per side (blocks), 0 (default) = same-side alerts are sent with an "add-on" note
+const GATE_REVERSAL = new Set((Bun.env.GATE_REVERSAL_TYPES ?? "sweep_choch,qml_retest,double").toLowerCase().split(/[,\s]+/).filter(Boolean));
+const TRACK_BLOCKED_FILE = TRACK_FILE.replace(/\.csv$/i, "") + "_blocked.csv";
+const realOpen = () => trackOpen.filter((a) => !a.shadow);
+
+type Gate = { verdict: "pass"; note?: string } | { verdict: "confirm"; early: Tracked } | { verdict: "block"; code: "same" | "opposite" | "lock"; reason: string };
+
+// Reversal types may trade against an open position and through a locked level (structure-confirmed turns)
+function isReversal(it: TrackItem): boolean {
+  if (GATE_REVERSAL.has(it.type)) return true;
+  return GATE_REVERSAL.has("double") && it.type === "setup" && /Double (top|bottom)/.test(it.desc);
+}
+
+const gateName = (a: TrackItem) => `${a.type === "setup" ? "setup" : a.type === "break5m" ? "5m break" : a.type === "early1m" ? "early 1m" : a.type} ${a.side} @${f1(a.plan.entry)} (${local(a.t)})`;
+
+// accepted = alerts already let through on this same candle (not in trackOpen yet)
+function gateCheck(it: TrackItem, accepted: TrackItem[] = []): Gate {
+  if (!GATE_ON) return { verdict: "pass" };
+  const step = CANDLE_MIN * 60_000;
+  if (it.type === "break5m") {
+    // the ⚡ 1m alert came from a 1m candle inside this 5m candle (or the one before): this close confirms it
+    const early = realOpen().find((a) => a.type === "early1m" && a.side === it.side && Math.abs(a.level - it.level) < 0.05 && a.t >= it.t - step && a.t < it.t + step);
+    if (early) return { verdict: "confirm", early };
+  }
+  // a trade whose stop or target price is already beyond the current price is over (the tracker books it at the 5m close)
+  const px = it.plan.entry;
+  const live = (a: TrackItem) => !(a.side === "BUY" ? px <= a.plan.sl || px >= a.plan.tp : px >= a.plan.sl || px <= a.plan.tp);
+  const open: TrackItem[] = [...realOpen(), ...accepted].filter(live);
+  const same = open.find((a) => a.side === it.side);
+  if (same && GATE_SAME_SIDE) return { verdict: "block", code: "same", reason: `a ${it.side} trade is already open: ${gateName(same)}` };
+  const rev = isReversal(it);
+  const opp = open.find((a) => a.side !== it.side);
+  if (opp && !rev) return { verdict: "block", code: "opposite", reason: `opposite trade still open: ${gateName(opp)}` };
+  trackState.locks = trackState.locks.filter((x) => x.until > it.t - step);
+  const lock = trackState.locks.find((x) => Math.abs(x.L - it.level) <= SAME_LEVEL && it.t < x.until);
+  if (lock && !rev) return { verdict: "block", code: "lock", reason: `level ${f1(lock.L)} locked after a stop-out until ${local(lock.until)}` };
+  if (same) return { verdict: "pass", note: `ℹ You already have a ${it.side} open (${gateName(same)}). This one is an add-on: skip it if you don't want more risk.` };
+  return { verdict: "pass" };
+}
+const withNote = (text: string, g: Gate) => (g.verdict === "pass" && g.note ? `${text}\n\n${g.note}` : text);
+
+function gateBlock(it: TrackItem, g: Extract<Gate, { verdict: "block" }>, blocked: TrackItem[]) {
+  console.log(`GATE BLOCK ${it.type} ${it.side} ${f1(it.level)} entry ${f1(it.plan.entry)}: ${g.reason}`);
+  it.shadow = true;
+  it.desc = `[${g.code}] ${it.desc}`;
+  blocked.push(it);
+}
+
+// The short note that replaces a 5m break card when it only confirms an open ⚡ early alert
+function confirmText(it: TrackItem, early: Tracked): string {
+  const word = it.side === "BUY" ? "above" : "below";
+  const p = early.plan;
+  return [
+    `✅ CONFIRMED: 5-min close ${word} ${B(f1(it.level))} — GOLD (${SYMBOL})`,
+    `⏰ 5-min candle ${B(`${local(it.t)}–${local(it.t + CANDLE_MIN * 60_000)}`)} (Dubai)`,
+    "",
+    `This confirms the ⚡ early ${it.side} alert from ${B(local(early.t))}.`,
+    "Same trade, no new entry. Plan unchanged:",
+    `Entry ${B(f1(p.entry))} | Stop Loss ${B(f1(p.sl))} | Take Profit ${B(f1(p.tp))}`,
+  ].join("\n");
+}
 
 function addTrackItems(track: TrackItem[], kept: Setup[], breakItems: TrackItem[], t: number) {
   for (const s of kept) if (s.plan) track.push({ type: "setup", side: s.side, desc: s.desc ?? "", level: s.level, plan: s.plan, t });
@@ -896,10 +1009,10 @@ function trackAdd(items: TrackItem[], from: number) {
       const dir = it.side === "BUY" ? 1 : -1;
       trackState.recent = trackState.recent.filter((r) => it.t - r.t <= 30 * 60_000);
       chop = trackState.recent.filter((r) => Math.abs(r.L - it.level) < 0.05 && r.dir === -dir).length;
-      trackState.recent.push({ L: it.level, dir, t: it.t });
+      if (!it.shadow) trackState.recent.push({ L: it.level, dir, t: it.t }); // v9.2: only alerts really sent count for chop
     }
     trackState.seq++;
-    const id = `${new Date(it.t).toISOString().slice(0, 16).replace(/[-:T]/g, "")}-${trackState.seq}`;
+    const id = `${new Date(it.t).toISOString().slice(0, 16).replace(/[-:T]/g, "")}-${it.shadow ? "B" : ""}${trackState.seq}`;
     trackOpen.push({ ...it, id, from, chop, last: 0, n: 0, mfe: 0, mae: 0 });
   }
   trackSave();
@@ -983,11 +1096,28 @@ function trackResolve(c: Candle): Done[] {
   trackOpen.push(...still);
   for (const d of done) {
     const row = csvRow(d);
+    if (d.a.shadow) {
+      console.log("TRACK_BLOCKED", row);
+      try {
+        if (!existsSync(TRACK_BLOCKED_FILE)) writeFileSync(TRACK_BLOCKED_FILE, TRACK_HEAD + "\n");
+        appendFileSync(TRACK_BLOCKED_FILE, row + "\n");
+      } catch (e) {
+        console.log("Blocked-log write failed:", scrub(e));
+      }
+      continue;
+    }
     console.log("TRACK", row);
     try {
       appendFileSync(TRACK_FILE, row + "\n");
     } catch (e) {
       console.log("Tracker write failed:", scrub(e));
+    }
+    // v9.2: a stop-out locks its level for the next GATE_LOCK_N candles (this candle's own new alerts included)
+    if (GATE_ON && GATE_LOCK_N > 0 && (d.result === "SL" || d.result === "SL_both")) {
+      const until = c.t + (GATE_LOCK_N + 1) * CANDLE_MIN * 60_000;
+      trackState.locks = trackState.locks.filter((x) => Math.abs(x.L - d.a.level) >= 0.05);
+      trackState.locks.push({ L: d.a.level, until });
+      console.log(`GATE LOCK ${f1(d.a.level)} until ${local(until)} (stop-out of ${d.a.id})`);
     }
   }
   trackSave();
@@ -1031,8 +1161,29 @@ function issuedSince(sinceMs: number): Issued[] {
     if (Date.parse(r[1] + ":00Z") < sinceMs) continue;
     out.push({ side: r[3], score: r[21] ? Number(r[21]) : null, result: r[13] === "TP" ? "TP" : r[13] === "TIMEOUT" ? "T" : "SL", net: Number(r[19]) || 0 });
   }
-  for (const a of trackOpen) if (a.t >= sinceMs) out.push({ side: a.side, score: a.plan.score ?? null, result: "OPEN", net: 0 });
+  for (const a of realOpen()) if (a.t >= sinceMs) out.push({ side: a.side, score: a.plan.score ?? null, result: "OPEN", net: 0 });
   return out;
+}
+
+// v9.2: what the trade gate stopped, and how those alerts would have done
+function gateRows(): string[][] {
+  try {
+    return existsSync(TRACK_BLOCKED_FILE) ? readFileSync(TRACK_BLOCKED_FILE, "utf8").split("\n").slice(1).filter(Boolean).map((l) => l.split(",")) : [];
+  } catch {
+    return [];
+  }
+}
+function gateSummaryText(sinceMs: number): string {
+  if (!GATE_ON) return "";
+  const all = gateRows();
+  const rows = all.filter((r) => Date.parse(r[20] + ":00Z") > sinceMs);
+  const by = (code: string) => fmtStat(stat(rows.filter((r) => r[4].startsWith(`[${code}]`))));
+  return [
+    "",
+    `🚧 ${B("Trade gate")} (alerts NOT sent, followed anyway — would-be results)`,
+    `Today: ${fmtStat(stat(rows))} | same side open ${by("same")} | opposite open ${by("opposite")} | level locked ${by("lock")}`,
+    `All time blocked: ${fmtStat(stat(all))}. Negative R here = the gate saved you that much.`,
+  ].join("\n");
 }
 
 function sideLine(icon: string, side: string, xs: Issued[]): string {
@@ -1057,7 +1208,7 @@ function bandLine(label: string, xs: Issued[], lo: number, hi: number): string {
 function summaryText(sinceMs: number): string | null {
   const all = trackRows();
   const rows = all.filter((r) => Date.parse(r[20] + ":00Z") > sinceMs);
-  if (!rows.length && !trackOpen.length) return null;
+  if (!rows.length && !trackOpen.length && !gateRows().length) return null;
   const by = (f: (r: string[]) => boolean) => fmtStat(stat(rows.filter(f)));
   const tot = stat(all);
   const xs = issuedSince(sinceMs);
@@ -1082,9 +1233,9 @@ function summaryText(sinceMs: number): string | null {
     `Score: 8-10 ${by((r) => Number(r[21]) >= 8)} | 6-7 ${by((r) => Number(r[21]) >= 6 && Number(r[21]) < 8)} | 1-5 ${by((r) => r[21] !== "" && r[21] !== undefined && Number(r[21]) < 6)}`,
     `Break alerts right after a flip on the same level (chop): ${by((r) => (r[2] === "break5m" || r[2] === "early1m") && r[12] !== "0")}`,
     `All time (since ${dubai(trackState.since)}): ${tot.n} alerts, win ${tot.n ? Math.round((100 * tot.w) / tot.n) : 0}%, avg ${sg(tot.n ? tot.r / tot.n : 0)}R, total ${sg(tot.r)}R`,
-    `Still open: ${trackOpen.length}`,
+    `Still open: ${realOpen().length}`,
     `R = planned stop distance, net of ${TRACK_COST} pts cost. Idealised fills, not real trades.`,
-  ].join("\n") + smcSummaryText(all, rows);
+  ].join("\n") + gateSummaryText(sinceMs) + smcSummaryText(all, rows);
 }
 
 async function sendFile(chat: string, name: string, body: string) {
@@ -1113,6 +1264,9 @@ async function trackSummary() {
   await sendTo(TG_SUMMARY, text, text.includes("<b>"));
   try {
     await sendFile(TG_SUMMARY, "alert_log.csv", readFileSync(TRACK_FILE, "utf8"));
+  } catch {}
+  try {
+    if (GATE_ON && existsSync(TRACK_BLOCKED_FILE)) await sendFile(TG_SUMMARY, "alert_log_blocked.csv", readFileSync(TRACK_BLOCKED_FILE, "utf8"));
   } catch {}
 }
 
@@ -1709,7 +1863,7 @@ function smcMsgSide(m: string): "BUY" | "SELL" | null {
 
 // Called once per new closed 5m candle with the messages evaluate() produced. Returns the same messages (a tag line appended to each) plus any new-type alerts;
 // pushes the matching tracker items into `track`. On any error the original messages come back untouched.
-function smcOnCandle(candles: Candle[], i: number, msgs: string[], track: TrackItem[]): string[] {
+function smcOnCandle(candles: Candle[], i: number, msgs: string[], track: TrackItem[], blocked?: TrackItem[]): string[] {
   if (!SMC_ON) return msgs;
   try {
     const c = candles[i];
@@ -1731,7 +1885,16 @@ function smcOnCandle(candles: Candle[], i: number, msgs: string[], track: TrackI
     }
     const extra = smcNewAlerts(ctx, c, trend);
     for (const x of extra) {
-      out = [...out, x.text];
+      let text = x.text;
+      if (blocked) {
+        const g = gateCheck(x.item, track); // v9.2 trade gate (new SMC types are never a 5m break, so no "confirm" here)
+        if (g.verdict === "block") {
+          gateBlock(x.item, g, blocked);
+          continue;
+        }
+        text = withNote(text, g);
+      }
+      out = [...out, text];
       track.push(x.item);
     }
     console.log(`SMC ${local(c.t)} kz=${kzOf(c.t)} atr=${f1(ctx.atr)} zone=${smcZone(ctx.range, c.c) || "-"} bias15=${ctx.bias15 || "-"} bias1h=${ctx.bias1h || "-"} fvg=${ctx.fvgs.length} ob=${ctx.obs.length} pools=${ctx.pools.length} sweeps=${ctx.sweeps.length} qml=${ctx.qmls.length} new=${extra.length}`);
@@ -1779,10 +1942,13 @@ async function handleCandle(candles: Candle[], i: number, levels: number[], manu
   console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`); // reference only, never sent to Telegram
   const done = trackResolve(c);
   const track: TrackItem[] = [];
-  let msgs = evaluate(candles.slice(0, i + 1), levels, manual, sentState, track);
-  msgs = smcOnCandle(candles, i, msgs, track); // v8.3: flags + tag line on existing alerts, new alert types. Never throws.
+  const blocked: TrackItem[] = []; // v9.2: alerts the trade gate stopped (followed silently for alert_log_blocked.csv)
+  const gate = GATE_ON ? blocked : undefined;
+  let msgs = evaluate(candles.slice(0, i + 1), levels, manual, sentState, track, gate);
+  msgs = smcOnCandle(candles, i, msgs, track, gate); // v8.3: flags + tag line on existing alerts, new alert types. Never throws.
   trackAdd(track, c.t + CANDLE_MIN * 60_000);
-  if (TRACK_NOTIFY) for (const d of done) await notify(resultText(d), false);
+  trackAdd(blocked, c.t + CANDLE_MIN * 60_000);
+  if (TRACK_NOTIFY) for (const d of done) if (!d.a.shadow) await notify(resultText(d), false);
   return msgs;
 }
 
@@ -1828,12 +1994,23 @@ async function earlyLoop() {
         if (Date.now() - (earlySent.get(key) ?? 0) < EARLY_COOLDOWN_MIN * 60_000) continue;
         earlySent.set(key, Date.now());
         const card = breakCard("1m", e.dir, e.L, e.c, allLevels.length ? allLevels : manual, last5Trend);
-        await notify(card.text);
         const ep = card.plan;
+        let text = card.text;
         if (ep) {
           const step = CANDLE_MIN * 60_000;
-          trackAdd([{ type: "early1m", side: e.dir > 0 ? "BUY" : "SELL", desc: `1m close ${e.dir > 0 ? "above" : "below"} ${f1(e.L)}`, level: e.L, plan: ep, t: e.c.t }], Math.ceil((e.c.t + 60_000) / step) * step);
+          const it: TrackItem = { type: "early1m", side: e.dir > 0 ? "BUY" : "SELL", desc: `1m close ${e.dir > 0 ? "above" : "below"} ${f1(e.L)}`, level: e.L, plan: ep, t: e.c.t };
+          const from = Math.ceil((e.c.t + 60_000) / step) * step;
+          const g = gateCheck(it); // v9.2 trade gate, decided before the message goes out
+          if (g.verdict === "block") {
+            const b: TrackItem[] = [];
+            gateBlock(it, g, b);
+            trackAdd(b, from);
+            continue;
+          }
+          trackAdd([it], from);
+          text = withNote(text, g);
         }
+        await notify(text);
       }
     } catch (e) {
       console.log("Early check failed:", scrub(e));
@@ -1870,7 +2047,7 @@ async function main() {
   await smcInit(); // v8.3: one larger history fetch for the SMC store (previous-day / Asia levels need > 1 day)
   for (const c of candles) trackResolve(c); // alerts left open by a restart are followed with the candles fetched now
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
-  await notify(`Bot v9.1 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.2 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   void earlyLoop();
   let fails = 0;
   let quiet = 0;
@@ -1931,7 +2108,7 @@ async function main() {
   }
 }
 
-export { marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+export { gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
 
 if (import.meta.main) {
   for (;;) {
