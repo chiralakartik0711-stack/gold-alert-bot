@@ -17,6 +17,12 @@
 // v8.7: candle-close alerts for 1-hour, 4-hour and daily candles with Open / High / Low / Close (daily also shows the new day's opening price). HTF_ALERTS=0 turns them off, HTF_FRAMES="1h,4h,1d".
 // v8.8: level-break alerts (5m ⬆/⬇ and early ⚡ 1m) use the same clean card as BUY / SELL: what happened, trade idea, score, trend note, bold numbers. Score is logged for them too.
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
+// v9.3: (1) every TP / SL / timeout result is posted to the group (RESULT_ALERTS=0 = off; TRACK_NOTIFY=1 still works as the old private-only mode);
+//       (2) "+1R reached" info alert: move the stop to breakeven, optionally book 50% (BE_ALERT=0 = off, BE_R=1 = trigger in R), then a
+//           "back at breakeven" note if price returns to the entry; only for plans with a target at least BE_R + 0.3 R away;
+//       (3) the tracker scores BOTH ways of managing each trade: hold to TP (r_net) vs 50% at +BE_R then SL at breakeven (r_be, be_state: none/be_stop/ran);
+//           two new CSV columns at the END (old files are migrated with a backup); the scorecard compares the two. Alerts themselves are unchanged.
+//       Candle-order rule: breakeven only counts from the candle AFTER the one that reached +BE_R; if that later candle touches the entry the rest exits at 0 (conservative).
 // v9.2: trade gate (GATE_ON=0 turns it off = exactly v9.1). Applies to every alert that carries a trade plan:
 //       (1) a 5m break that confirms an open ⚡ early 1m alert on the same level + side is sent as a short "CONFIRMED, same trade" note, not a new trade;
 //       (2) same side already open: the alert is sent with an "add-on, skip it if you don't want more risk" note (GATE_SAME_SIDE=1 blocks it instead);
@@ -865,14 +871,33 @@ type SmcSent = { type: string; dir: number; t: number; key: string };
 // limit = the plan's entry is a resting limit order: the tracker waits for a fill (SMC_FILL_CANDLES) before following SL/TP (v9.0, silver bullet only)
 // shadow = blocked by the v9.2 trade gate: not sent, followed only for alert_log_blocked.csv
 type TrackItem = { type: "setup" | "break5m" | "early1m" | "sweep_choch" | "qml_retest" | "silver_bullet"; side: "BUY" | "SELL"; desc: string; level: number; plan: Plan; t: number; flags?: SmcFlags; limit?: boolean; shadow?: boolean };
-type Tracked = TrackItem & { id: string; from: number; chop: number; last: number; n: number; mfe: number; mae: number; filled?: boolean; pend?: number; pendLast?: number };
+type Tracked = TrackItem & { id: string; from: number; chop: number; last: number; n: number; mfe: number; mae: number; filled?: boolean; pend?: number; pendLast?: number; beAt?: number; beStop?: number };
 type Done = { a: Tracked; result: "TP" | "SL" | "SL_both" | "TIMEOUT"; exit: number; gross: number; net: number; t: number };
 
 const OLD_HEAD = "id,candle_utc,type,side,pattern,level,entry,sl,tp,risk_pts,rr_plan,trend,chop,result,exit,candles,mfe_r,mae_r,r_gross,r_net,resolved_utc,score"; // v8.9 header (22 columns, with score)
 const OLD_HEAD21 = OLD_HEAD.replace(",score", ""); // v8.2-v8.4 header (21 columns)
 const FLAG_COLS = ["in_killzone", "swept_liq", "at_ob", "in_fvg", "zone", "choch_recent", "qml"]; // v9.0: appended at the END
-const TRACK_HEAD = OLD_HEAD + "," + FLAG_COLS.join(",");
+const V90_HEAD = OLD_HEAD + "," + FLAG_COLS.join(","); // v9.0-v9.2 header (29 columns)
+const BE_COLS = ["r_be", "be_state"]; // v9.3: appended at the END
+const TRACK_HEAD = V90_HEAD + "," + BE_COLS.join(",");
 const trackOpen: Tracked[] = [];
+// ---- v9.3 result alerts + partial-booking test ----
+const RESULT_ALERTS = (Bun.env.RESULT_ALERTS ?? "1") !== "0";
+const BE_ALERT = (Bun.env.BE_ALERT ?? "1") !== "0";
+const BE_R = Math.max(0.3, Number(Bun.env.BE_R ?? "1") || 1); // the move (in R) at which half is booked and the stop goes to breakeven
+const BE_FRAC = 0.5; // share of the lot booked at BE_R
+const beEligible = (p: Plan) => p.rr >= BE_R + 0.3; // a target barely beyond the trigger gets no partial plan
+const trackEvents: { kind: "reach" | "stop"; a: Tracked }[] = [];
+const takeTrackEvents = () => trackEvents.splice(0);
+// R result if half is booked at +BE_R and the rest gets its stop at breakeven (same cost model as r_net)
+function beResult(d: Done): { r: number; state: "none" | "be_stop" | "ran" } {
+  const a = d.a;
+  const cost = TRACK_COST / a.plan.risk;
+  if (!a.beAt) return { r: d.net, state: "none" };
+  if (a.beStop) return { r: BE_FRAC * BE_R - cost, state: "be_stop" };
+  if (d.result === "SL" || d.result === "SL_both") return { r: d.net, state: "none" };
+  return { r: BE_FRAC * BE_R + (1 - BE_FRAC) * d.gross - cost, state: "ran" };
+}
 const trackState = { seq: 0, since: 0, lastSummaryAt: 0, recent: [] as { L: number; dir: number; t: number }[], smcSent: [] as SmcSent[], locks: [] as { L: number; until: number }[] };
 
 // ---- v9.2 trade gate ----
@@ -966,6 +991,7 @@ function trackLoad() {
     if (!trackState.since) trackState.since = Date.now();
     if (!existsSync(TRACK_FILE)) writeFileSync(TRACK_FILE, TRACK_HEAD + "\n");
     else console.log("CSV check:", migrateCsv(TRACK_FILE));
+    if (existsSync(TRACK_BLOCKED_FILE)) console.log("Blocked CSV check:", migrateCsv(TRACK_BLOCKED_FILE));
   } catch (e) {
     console.log("Tracker load failed:", scrub(e));
   }
@@ -981,11 +1007,11 @@ function migrateCsv(file: string): "none" | "ok" | "migrated" | "unknown" {
     writeFileSync(file, TRACK_HEAD + "\n" + lines.slice(1).filter((l) => l.trim()).map((l) => padRow(l)).join("\n") + (lines.slice(1).some((l) => l.trim()) ? "\n" : ""));
     return "migrated";
   }
-  if (head !== OLD_HEAD && head !== OLD_HEAD21) {
-    console.log("CSV header is not the v8.9 header, left untouched:", head.slice(0, 80));
+  if (head !== OLD_HEAD && head !== OLD_HEAD21 && head !== V90_HEAD) {
+    console.log("CSV header is not a known header, left untouched:", head.slice(0, 80));
     return "unknown";
   }
-  const bak = file + ".v89.bak";
+  const bak = file + (head === V90_HEAD ? ".v92.bak" : ".v89.bak");
   if (!existsSync(bak)) writeFileSync(bak, readFileSync(file));
   const rows = lines.slice(1).filter((l) => l.trim()).map((l) => padRow(head === OLD_HEAD21 ? l + "," : l)); // 21-col rows get a blank score first
   const tmp = file + ".tmp";
@@ -993,10 +1019,10 @@ function migrateCsv(file: string): "none" | "ok" | "migrated" | "unknown" {
   renameSync(tmp, file);
   return "migrated";
 }
-const COLS_OLD = OLD_HEAD.split(",").length;
+const COLS_ALL = TRACK_HEAD.split(",").length;
 function padRow(l: string): string {
   const n = l.split(",").length;
-  return n >= COLS_OLD + FLAG_COLS.length ? l : l + ",".repeat(COLS_OLD + FLAG_COLS.length - n);
+  return n >= COLS_ALL ? l : l + ",".repeat(COLS_ALL - n);
 }
 
 // from = start time of the first 5m candle that may count for these alerts
@@ -1025,10 +1051,21 @@ function stepAlert(a: Tracked, c: Candle): Done | null {
   a.n++;
   const buy = a.side === "BUY";
   const p = a.plan;
-  a.mfe = Math.max(a.mfe, (buy ? c.h - p.entry : p.entry - c.l) / p.risk);
+  const fav = (buy ? c.h - p.entry : p.entry - c.l) / p.risk;
+  const eligible = beEligible(p);
+  // v9.3: breakeven counts only from the candle AFTER the one that reached +BE_R (order inside a candle is unknown)
+  if (eligible && a.beAt && !a.beStop && c.t > a.beAt && (buy ? c.l <= p.entry : c.h >= p.entry)) {
+    a.beStop = c.t;
+    if (!a.shadow && BE_ALERT) trackEvents.push({ kind: "stop", a });
+  }
+  a.mfe = Math.max(a.mfe, fav);
   a.mae = Math.max(a.mae, (buy ? p.entry - c.l : c.h - p.entry) / p.risk);
   const hitSl = buy ? c.l <= p.sl : c.h >= p.sl;
   const hitTp = buy ? c.h >= p.tp : c.l <= p.tp;
+  if (eligible && !a.beAt && fav >= BE_R && !hitSl) {
+    a.beAt = c.t; // a candle that also hit the stop is not counted (conservative)
+    if (!a.shadow && BE_ALERT && !hitTp) trackEvents.push({ kind: "reach", a });
+  }
   const done = (result: Done["result"], exit: number, gross: number): Done => ({ a, result, exit, gross, net: gross - TRACK_COST / p.risk, t: c.t + CANDLE_MIN * 60_000 });
   if (hitSl && hitTp) return done("SL_both", p.sl, -1);
   if (hitSl) return done("SL", p.sl, -1);
@@ -1044,10 +1081,12 @@ function csvRow(d: Done): string {
   const a = d.a;
   const p = a.plan;
   const f = (x: number) => x.toFixed(2);
+  const be = beResult(d);
   return [
     a.id, new Date(a.t).toISOString().slice(0, 16), a.type, a.side, csvClean(a.desc), f(a.level), f(p.entry), f(p.sl), f(p.tp), f(p.risk), f(p.rr),
     p.trend, a.chop, d.result, f(d.exit), a.n, f(a.mfe), f(a.mae), f(d.gross), f(d.net), new Date(d.t).toISOString().slice(0, 16), p.score ?? "",
     ...FLAG_COLS.map((k) => (a.flags ? (a.flags as any)[k] ?? "" : "")),
+    f(be.r), be.state,
   ].join(",");
 }
 
@@ -1126,8 +1165,51 @@ function trackResolve(c: Candle): Done[] {
 
 function resultText(d: Done): string {
   const a = d.a;
-  const mark = d.result === "TP" ? "✅ TP" : d.result === "TIMEOUT" ? "⏱ timeout" : "❌ SL";
-  return `📊 ${a.side} ${a.desc} @${f1(a.plan.entry)} → ${mark} ${d.net >= 0 ? "+" : ""}${d.net.toFixed(1)}R net (${a.n * CANDLE_MIN} min)`;
+  const p = a.plan;
+  const head = d.result === "TP" ? `✅ ${B("TP HIT")}` : d.result === "TIMEOUT" ? `⏱ ${B("TIMED OUT")} (closed at market)` : `❌ ${B("SL HIT")}`;
+  const lines = [
+    `${head} — ${a.side} ${B(f1(p.entry))} → ${B(f1(d.exit))}`,
+    `${B(sg(d.net) + "R")} net after cost | ${a.n * CANDLE_MIN} min | alert ${B(local(a.t))} (Dubai) | ${a.desc}`,
+  ];
+  const be = beResult(d);
+  if (a.beStop) lines.push(`ℹ Price had returned to breakeven (${B(f1(p.entry))}) at ${B(local(a.beStop))}: if you moved your SL there, the rest of the trade closed at 0 (about ${B(sg(be.r) + "R")} in total with a 50% partial).`);
+  else if (be.state === "ran" && d.result === "TP") lines.push(`ℹ With 50% booked at +${BE_R}R and the stop at breakeven: ${B(sg(be.r) + "R")} instead of ${sg(d.net)}R.`);
+  return lines.join("\n");
+}
+
+// v9.3: information alerts for the partial-booking idea (never part of the trade plan itself)
+function eventText(e: { kind: "reach" | "stop"; a: Tracked }): string {
+  const a = e.a;
+  const p = a.plan;
+  if (e.kind === "reach")
+    return [
+      `🛡 ${B(`+${BE_R}R REACHED`)} — ${a.side} @${B(f1(p.entry))} (alert ${B(local(a.t))})`,
+      `Price moved at least ${B(f1(p.risk * BE_R))} pts in your favour in the last 5-min candle.`,
+      `Option: move your Stop Loss to breakeven ${B(f1(p.entry))} (and book 50% if your lot is 0.02 or more). Take Profit stays ${B(f1(p.tp))}.`,
+    ].join("\n");
+  return [
+    `🛡 ${B("BACK AT BREAKEVEN")} — ${a.side} @${B(f1(p.entry))} (alert ${B(local(a.t))})`,
+    `Price returned to the entry. If you moved your SL to breakeven, the rest is closed at 0; the part booked at +${BE_R}R stays as profit.`,
+  ].join("\n");
+}
+
+// v9.3 scorecard block: the same trades managed two ways
+function bePlanText(all: string[][], rows: string[][]): string {
+  const part = (rs: string[][]) => {
+    const x = rs.filter((r) => r[29] !== undefined && r[29] !== "");
+    return {
+      n: x.length,
+      hold: x.reduce((t, r) => t + (Number(r[19]) || 0), 0),
+      be: x.reduce((t, r) => t + (Number(r[29]) || 0), 0),
+      stop: x.filter((r) => r[30] === "be_stop").length,
+      ran: x.filter((r) => r[30] === "ran").length,
+    };
+  };
+  const a = part(all);
+  if (!a.n) return "";
+  const t = part(rows);
+  const f = (q: ReturnType<typeof part>) => `${q.n} trades: hold to TP ${sg(q.hold)}R | 50% at +${BE_R}R then breakeven ${sg(q.be)}R (${q.stop} stopped at breakeven, ${q.ran} ran on)`;
+  return ["", `🛡 ${B("Partial-booking test")} (same trades, two ways to manage them)`, `Today: ${f(t)}`, `All time: ${f(a)}`].join("\n");
 }
 
 function trackRows(): string[][] {
@@ -1235,7 +1317,7 @@ function summaryText(sinceMs: number): string | null {
     `All time (since ${dubai(trackState.since)}): ${tot.n} alerts, win ${tot.n ? Math.round((100 * tot.w) / tot.n) : 0}%, avg ${sg(tot.n ? tot.r / tot.n : 0)}R, total ${sg(tot.r)}R`,
     `Still open: ${realOpen().length}`,
     `R = planned stop distance, net of ${TRACK_COST} pts cost. Idealised fills, not real trades.`,
-  ].join("\n") + gateSummaryText(sinceMs) + smcSummaryText(all, rows);
+  ].join("\n") + gateSummaryText(sinceMs) + bePlanText(all, rows) + smcSummaryText(all, rows);
 }
 
 async function sendFile(chat: string, name: string, body: string) {
@@ -1948,7 +2030,8 @@ async function handleCandle(candles: Candle[], i: number, levels: number[], manu
   msgs = smcOnCandle(candles, i, msgs, track, gate); // v8.3: flags + tag line on existing alerts, new alert types. Never throws.
   trackAdd(track, c.t + CANDLE_MIN * 60_000);
   trackAdd(blocked, c.t + CANDLE_MIN * 60_000);
-  if (TRACK_NOTIFY) for (const d of done) if (!d.a.shadow) await notify(resultText(d), false);
+  for (const e of takeTrackEvents()) await notify(eventText(e)); // v9.3: +1R reached / back at breakeven
+  if (RESULT_ALERTS || TRACK_NOTIFY) for (const d of done) if (!d.a.shadow) await notify(resultText(d), RESULT_ALERTS); // v9.3: TP / SL hit to the group
   return msgs;
 }
 
@@ -2046,8 +2129,9 @@ async function main() {
   trackLoad();
   await smcInit(); // v8.3: one larger history fetch for the SMC store (previous-day / Asia levels need > 1 day)
   for (const c of candles) trackResolve(c); // alerts left open by a restart are followed with the candles fetched now
+  takeTrackEvents(); // v9.3: what happened while the bot was down is logged, not announced
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
-  await notify(`Bot v9.2 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.3 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   void earlyLoop();
   let fails = 0;
   let quiet = 0;
@@ -2108,7 +2192,7 @@ async function main() {
   }
 }
 
-export { gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+export { takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
 
 if (import.meta.main) {
   for (;;) {
