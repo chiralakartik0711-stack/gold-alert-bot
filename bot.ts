@@ -17,6 +17,8 @@
 // v8.7: candle-close alerts for 1-hour, 4-hour and daily candles with Open / High / Low / Close (daily also shows the new day's opening price). HTF_ALERTS=0 turns them off, HTF_FRAMES="1h,4h,1d".
 // v8.8: level-break alerts (5m ⬆/⬇ and early ⚡ 1m) use the same clean card as BUY / SELL: what happened, trade idea, score, trend note, bold numbers. Score is logged for them too.
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
+// v9.5: BUY / SELL stands out in every trade alert (not in candle-close messages): bold, full-width letters (Telegram has no font sizes; wide letters
+//       look bigger) and a doubled colour icon. SIDE_WIDE=0 = plain bold BUY / SELL. Alert logic unchanged.
 // v9.4: every 1-hour candle-close message also lists the current levels (nearest 3 above / below with distance, ★ = your own levels, plus your full list).
 //       HTF_LEVELS=0 turns that off. 4-hour and daily messages are unchanged.
 // v9.3: (1) every TP / SL / timeout result is posted to the group (RESULT_ALERTS=0 = off; TRACK_NOTIFY=1 still works as the old private-only mode);
@@ -116,6 +118,11 @@ type Candle = { t: number; o: number; h: number; l: number; c: number };
 const f1 = (x: number) => x.toFixed(1);
 const B = (x: string | number) => `<b>${x}</b>`; // bold (Telegram HTML mode)
 const stripTags = (s: string) => s.replace(/<\/?b>/g, "");
+// v9.5: BUY / SELL highlight. Telegram cannot change font size, so the word is bold AND written in full-width letters (they render wider).
+const SIDE_WIDE = Bun.env.SIDE_WIDE !== "0";
+const sideWord = (side: "BUY" | "SELL") => B(SIDE_WIDE ? (side === "BUY" ? "ＢＵＹ" : "ＳＥＬＬ") : side);
+const sideBig = (side: "BUY" | "SELL") => `${side === "BUY" ? "🟢" : "🔴"} ${sideWord(side)}`; // for "Trade idea: ..."
+const sideHead = (side: "BUY" | "SELL") => { const i = side === "BUY" ? "🟢" : "🔴"; return `${i}${i} ${sideWord(side)} ${i}${i}`; }; // alert headline
 // escape everything for Telegram HTML except our own <b> tags
 const toHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/&lt;(\/?)b&gt;/g, "<$1b>");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -294,7 +301,6 @@ function setupText(side: "BUY" | "SELL", pats: string[], level: number, c: Candl
     tp = ahead.length ? ahead[0] : entry - 2 * risk;
   }
   const rr = Math.abs(tp - entry) / risk;
-  const icon = side === "BUY" ? "🟢" : "🔴";
   const withTrend = trend !== null && (side === "BUY" ? c.c >= trend : c.c <= trend);
   const score = planScore(trend === null ? "na" : withTrend ? "with" : "against", rr, risk, pats.length, tag === "");
   const grade = gradeOf(score);
@@ -306,7 +312,7 @@ function setupText(side: "BUY" | "SELL", pats: string[], level: number, c: Candl
   if (candleBased && !ownLevel) why.push(`• At price level ${B(f1(level))}${tag ? " (auto-detected)" : ""}`);
   const notes = planNotes(side, trend, withTrend, rr);
   return (
-    `${icon} ${side} — GOLD (${SYMBOL})\n` +
+    `${sideHead(side)} — GOLD (${SYMBOL})\n` +
     `⏰ 5-min candle ${B(`${local(c.t)}–${local(c.t + CANDLE_MIN * 60_000)}`)} (Dubai)\n\n` +
     `📌 Why\n${why.join("\n")}\n\n` +
     `📊 Trade plan\n` +
@@ -391,7 +397,7 @@ function breakCard(kind: "5m" | "1m", dir: number, L: number, c: Candle, levels:
   if (plan) {
     lines.push(
       "",
-      `📊 Trade idea: ${side}`,
+      `📊 Trade idea: ${sideBig(side)}`,
       `Entry: around ${B(f1(plan.entry))}`,
       `Stop Loss: ${B(f1(plan.sl))} (risk ${B(f1(plan.risk))} points)`,
       `Take Profit: ${B(f1(plan.tp))} (reward ${B(f1(Math.abs(plan.tp - plan.entry)))} points)`,
@@ -1827,7 +1833,7 @@ function smcText(c: Candle, x: SmcCand, trend: number | null, tag: string): stri
   const p = x.plan;
   const buy = x.side === "BUY";
   return (
-    `${buy ? "🟢" : "🔴"} ${x.side} setup ${SYMBOL} 5m, candle ${local(c.t)}\n` +
+    `${sideHead(x.side)} setup ${SYMBOL} 5m, candle ${local(c.t)}\n` +
     `${x.pattern}\n` +
     `Entry ~${f1(p.entry)}${x.limit ? " (limit)" : ""} | SL ${f1(p.sl)} (${f1(p.risk)} pts) | TP ${f1(p.tp)} | R:R ${f1(p.rr)}` +
     (trend === null
@@ -1971,7 +1977,8 @@ function smcStatusText(): string {
 }
 
 function smcMsgSide(m: string): "BUY" | "SELL" | null {
-  return m.startsWith("🟢 BUY") || m.startsWith("⬆") ? "BUY" : m.startsWith("🔴 SELL") || m.startsWith("⬇") ? "SELL" : null;
+  const h = stripTags(m); // v9.5: the headline now has bold full-width BUY / SELL
+  return /^🟢+ (BUY|ＢＵＹ)/u.test(h) || h.startsWith("⬆") ? "BUY" : /^🔴+ (SELL|ＳＥＬＬ)/u.test(h) || h.startsWith("⬇") ? "SELL" : null;
 }
 
 // Called once per new closed 5m candle with the messages evaluate() produced. Returns the same messages (a tag line appended to each) plus any new-type alerts;
@@ -2162,7 +2169,7 @@ async function main() {
   for (const c of candles) trackResolve(c); // alerts left open by a restart are followed with the candles fetched now
   takeTrackEvents(); // v9.3: what happened while the bot was down is logged, not announced
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
-  await notify(`Bot v9.4 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.5 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   void earlyLoop();
   let fails = 0;
   let quiet = 0;
@@ -2223,7 +2230,7 @@ async function main() {
   }
 }
 
-export { levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+export { sideHead, sideBig, smcMsgSide, setupText, smcText, levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
 
 if (import.meta.main) {
   for (;;) {
