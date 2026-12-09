@@ -17,6 +17,8 @@
 // v8.7: candle-close alerts for 1-hour, 4-hour and daily candles with Open / High / Low / Close (daily also shows the new day's opening price). HTF_ALERTS=0 turns them off, HTF_FRAMES="1h,4h,1d".
 // v8.8: level-break alerts (5m ⬆/⬇ and early ⚡ 1m) use the same clean card as BUY / SELL: what happened, trade idea, score, trend note, bold numbers. Score is logged for them too.
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
+// v9.4: every 1-hour candle-close message also lists the current levels (nearest 3 above / below with distance, ★ = your own levels, plus your full list).
+//       HTF_LEVELS=0 turns that off. 4-hour and daily messages are unchanged.
 // v9.3: (1) every TP / SL / timeout result is posted to the group (RESULT_ALERTS=0 = off; TRACK_NOTIFY=1 still works as the old private-only mode);
 //       (2) "+1R reached" info alert: move the stop to breakeven, optionally book 50% (BE_ALERT=0 = off, BE_R=1 = trigger in R), then a
 //           "back at breakeven" note if price returns to the entry; only for plans with a target at least BE_R + 0.3 R away;
@@ -772,7 +774,26 @@ async function fetchHtf(f: Htf, n = 4): Promise<{ rows: Candle[]; src: string }>
   return { rows: await fetchTwelve(n, f.td), src: "Twelve Data" };
 }
 
-function htfText(f: Htf, c: Candle, nextOpen: number | null, src: string): string {
+const HTF_LEVELS = Bun.env.HTF_LEVELS !== "0"; // v9.4: current levels in every 1-hour candle-close message
+
+// nearest 3 levels above and below the price (distance in points), ★ = one of your own levels, then your full list
+function levelLines(price: number, all: number[], mine: number[]): string[] {
+  const uniq = [...new Set(all.map((x) => Math.round(x * 100) / 100))];
+  const isMine = (L: number) => mine.some((m) => Math.abs(m - L) < 0.05);
+  const fmt = (L: number) => `${f1(L)}${isMine(L) ? "★" : ""} (${L > price ? "+" : "-"}${f1(Math.abs(L - price))})`;
+  const up = uniq.filter((L) => L > price).sort((a, b) => a - b).slice(0, 3);
+  const dn = uniq.filter((L) => L <= price).sort((a, b) => b - a).slice(0, 3);
+  if (!up.length && !dn.length) return [];
+  return [
+    "",
+    `📍 ${B("Levels near price")}`,
+    ...(up.length ? [`↑ ${up.map(fmt).join(" · ")}`] : []),
+    ...(dn.length ? [`↓ ${dn.map(fmt).join(" · ")}`] : []),
+    ...(mine.length ? [`★ your levels: ${[...mine].sort((a, b) => a - b).map(f1).join(" · ")}`] : []),
+  ];
+}
+
+function htfText(f: Htf, c: Candle, nextOpen: number | null, src: string, lvl: string[] = []): string {
   const f2 = (x: number) => x.toFixed(2);
   const chg = c.c - c.o;
   const day = (t: number) => new Date(t + LOCAL_UTC_OFFSET * 3600_000).toUTCString().slice(5, 11);
@@ -789,6 +810,7 @@ function htfText(f: Htf, c: Candle, nextOpen: number | null, src: string): strin
     `Low: ${B(f2(c.l))}`,
     `Close: ${B(f2(c.c))}`,
     `Range: ${B(f2(c.h - c.l))} points`,
+    ...lvl,
     ...(f.tf === "1d" && nextOpen !== null ? ["", `🌅 New day opened at ${B(f2(nextOpen))} (${local(c.t + f.ms)} Dubai)`] : []),
     ...(src === "Exness" ? [] : ["", `Source: ${src} (may differ slightly from Exness)`]),
   ].join("\n");
@@ -816,7 +838,16 @@ async function htfAlert(closeT: number, now = Date.now(), onlyTf?: string): Prom
         console.log(`HTF ${f.tf}: candle ${new Date(closeT - f.ms).toISOString()} not in the feed, skipped`);
         continue;
       }
-      parts.push(htfText(f, c, nx ? nx.o : null, src));
+      let lvl: string[] = [];
+      if (HTF_LEVELS && f.tf === "1h") {
+        try {
+          const mine = loadLevels();
+          lvl = levelLines(c.c, allLevels.length ? allLevels : mine, mine); // allLevels = manual + auto from the last 5m poll
+        } catch (e) {
+          console.log("HTF levels failed:", scrub(e));
+        }
+      }
+      parts.push(htfText(f, c, nx ? nx.o : null, src, lvl));
     } catch (e) {
       console.log(`HTF ${f.tf} failed:`, scrub(e));
     }
@@ -2131,7 +2162,7 @@ async function main() {
   for (const c of candles) trackResolve(c); // alerts left open by a restart are followed with the candles fetched now
   takeTrackEvents(); // v9.3: what happened while the bot was down is logged, not announced
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
-  await notify(`Bot v9.3 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.4 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   void earlyLoop();
   let fails = 0;
   let quiet = 0;
@@ -2192,7 +2223,7 @@ async function main() {
   }
 }
 
-export { takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+export { levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
 
 if (import.meta.main) {
   for (;;) {
