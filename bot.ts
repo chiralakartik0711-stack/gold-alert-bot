@@ -17,6 +17,12 @@
 // v8.7: candle-close alerts for 1-hour, 4-hour and daily candles with Open / High / Low / Close (daily also shows the new day's opening price). HTF_ALERTS=0 turns them off, HTF_FRAMES="1h,4h,1d".
 // v8.8: level-break alerts (5m ⬆/⬇ and early ⚡ 1m) use the same clean card as BUY / SELL: what happened, trade idea, score, trend note, bold numbers. Score is logged for them too.
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
+// v9.6 (from the 8-10 Dec log): 1m alerts off (EARLY_ALERTS=0, slippage ate their edge); 5m level breaks are notes "wait for the retest"
+//       (BREAK_TRADES=1 restores trades; notes are still followed in the blocked log as [note]); setup stops get an ATR buffer
+//       (max(SL_BUFFER, ATR_SL_K x 5m ATR14), ATR_SL_K=0.5); score re-weighted (trend 2/1, best reward:risk 1.5-2.2, +1 with the news bias);
+//       news bias from the ForexFactory calendar (high-impact USD): heads-up 15 min before, notes only in the first 15 min after the release,
+//       then the 15-min reaction sets a BUY/SELL bias for NEWS_HOLD_MIN (120) min: against-bias setups become notes ([news]); the bias is
+//       cancelled if price closes back past the pre-news price. NEWS_BIAS=0 turns it off.
 // v9.5: BUY / SELL stands out in every trade alert (not in candle-close messages): bold, full-width letters (Telegram has no font sizes; wide letters
 //       look bigger) and a doubled colour icon. SIDE_WIDE=0 = plain bold BUY / SELL. Alert logic unchanged.
 // v9.4: every 1-hour candle-close message also lists the current levels (nearest 3 above / below with distance, ★ = your own levels, plus your full list).
@@ -88,6 +94,10 @@ const DT_TOL = 2.0; // the two tops may differ by at most this many pts
 const DT_DEPTH = 6.0; // pullback between the tops at least this deep
 const DT_BREAK_WINDOW = 30; // a neckline break counts within this many candles of the second top
 const DT_SL_FRAC = 0.5; // neckline-break stop sits this fraction of the pattern height above the neckline
+const ATR_SL_K = Math.max(0, Number(Bun.env.ATR_SL_K ?? "0.5") || 0); // v9.6: setup stop buffer = max(SL_BUFFER, ATR_SL_K x 5m ATR14)
+const BREAK_TRADES = Bun.env.BREAK_TRADES === "1"; // v9.6: 0 (default) = a 5m level break is a note (wait for the retest), followed silently as [note]
+let curAtr = 0; // 5m ATR14 of the candle being evaluated (set in rawSetups)
+const slBuf = () => Math.max(SL_BUFFER, ATR_SL_K * curAtr);
 const BRK_SL = 2.0; // level-break plan: stop this many pts beyond the broken level
 const DT_REJECT_ON = Bun.env.DT_REJECT_ALERTS === "1"; // backtest: "2nd top rejected" lost ~0.2R/trade, so off by default
 const EARLY_ON = Bun.env.EARLY_ALERTS !== "0"; // 1-minute break alerts on your manual levels (MetaApi only)
@@ -270,9 +280,11 @@ function patterns(c: Candle, p: Candle, prior: Candle[]): [string[], string[]] {
   return [bull, bear];
 }
 
-// plan score /10 (a checklist, not a win probability): trend 3 + reward:risk 3 + reasons 2 + your own level 1 + tight stop 1
-function planScore(trend: "with" | "against" | "na", rr: number, risk: number, reasons: number, ownLevel: boolean): number {
-  return (trend === "na" ? 1 : trend === "with" ? 3 : 0) + (rr >= 2 ? 3 : rr >= MIN_RR ? 2 : rr >= 1 ? 1 : 0) + (reasons >= 2 ? 2 : 1) + (ownLevel ? 1 : 0) + (risk <= 6 ? 1 : 0);
+// plan score /10 (a checklist, not a win probability). v9.6 re-weight from the 8-10 Dec log (with-trend and far targets won less):
+// trend 2 (against / unknown 1) + reward:risk 3 (1.5-2.2 best, beyond 2.2 = 2) + reasons 2 + your own level 1 + tight stop 1 + with the news bias 1
+function planScore(trend: "with" | "against" | "na", rr: number, risk: number, reasons: number, ownLevel: boolean, news = 0): number {
+  const rrPts = rr >= MIN_RR && rr <= 2.2 ? 3 : rr > 2.2 ? 2 : rr >= 1.2 ? 2 : rr >= 1 ? 1 : 0;
+  return Math.min(10, (trend === "with" ? 2 : 1) + rrPts + (reasons >= 2 ? 2 : 1) + (ownLevel ? 1 : 0) + (risk <= 6 ? 1 : 0) + news);
 }
 const gradeOf = (s: number) => (s >= 8 ? "Strong" : s >= 6 ? "Good" : s >= 4 ? "Average" : "Weak");
 
@@ -286,7 +298,7 @@ function planNotes(side: "BUY" | "SELL", trend: number | null, withTrend: boolea
 
 function setupText(side: "BUY" | "SELL", pats: string[], level: number, c: Candle, levels: number[], trend: number | null = null, tag = "", plan?: { sl: number; tp: number }, out?: Plan): string | null {
   const entry = c.c;
-  const sl = plan ? plan.sl : side === "BUY" ? c.l - SL_BUFFER : c.h + SL_BUFFER;
+  const sl = plan ? plan.sl : side === "BUY" ? c.l - slBuf() : c.h + slBuf();
   const risk = side === "BUY" ? entry - sl : sl - entry;
   if (risk <= 0 || risk > MAX_RISK) return null;
   let tp: number;
@@ -302,7 +314,8 @@ function setupText(side: "BUY" | "SELL", pats: string[], level: number, c: Candl
   }
   const rr = Math.abs(tp - entry) / risk;
   const withTrend = trend !== null && (side === "BUY" ? c.c >= trend : c.c <= trend);
-  const score = planScore(trend === null ? "na" : withTrend ? "with" : "against", rr, risk, pats.length, tag === "");
+  const newsPt = newsBonus(side, c.t);
+  const score = planScore(trend === null ? "na" : withTrend ? "with" : "against", rr, risk, pats.length, tag === "", newsPt);
   const grade = gradeOf(score);
   if (out) Object.assign(out, { entry, sl, tp, risk, rr, trend: trend === null ? "na" : withTrend ? "with" : "against", score });
   // the reasons, in plain English (one bullet each); the raw pattern names stay in the tracker log
@@ -311,6 +324,7 @@ function setupText(side: "BUY" | "SELL", pats: string[], level: number, c: Candl
   const ownLevel = pats.some((p) => /^(Break & retest|FVG retest|Double )/.test(p)); // these already name their own level
   if (candleBased && !ownLevel) why.push(`• At price level ${B(f1(level))}${tag ? " (auto-detected)" : ""}`);
   const notes = planNotes(side, trend, withTrend, rr);
+  if (newsPt) notes.push(`📰 With the news bias (${side})`);
   return (
     `${sideHead(side)} — GOLD (${SYMBOL})\n` +
     `⏰ 5-min candle ${B(`${local(c.t)}–${local(c.t + CANDLE_MIN * 60_000)}`)} (Dubai)\n\n` +
@@ -394,7 +408,9 @@ function breakCard(kind: "5m" | "1m", dir: number, L: number, c: Candle, levels:
     `Price closed ${word} ${B(f1(L))} on the ${mins}-min chart (close ${B(f1(c.c))})`,
   ];
   if (kind === "1m") lines.push("The 5-min candle close will confirm it.");
-  if (plan) {
+  if (plan && kind === "5m" && !BREAK_TRADES) {
+    lines.push("", `👀 ${B("No trade yet")}: wait for a retest of ${B(f1(L))}. If it holds, a ${side} setup alert will follow.`);
+  } else if (plan) {
     lines.push(
       "",
       `📊 Trade idea: ${sideBig(side)}`,
@@ -571,6 +587,8 @@ function rawSetups(candles: Candle[], levels: number[], manual: number[]): RawSe
   const retest = findRetest(candles, levels);
   const fvg = findFvg(candles);
   const trend = ema(candles, EMA_PERIOD);
+  const atrS = smcAtrSeries(candles.slice(-30), 14);
+  curAtr = Number.isFinite(atrS[atrS.length - 1]) ? atrS[atrS.length - 1] : 0;
   const bx = breakAlerts(candles, manual, levels, trend);
   const breaks = bx.map((b) => b.text);
   const breakPairs = bx.map((b) => ({
@@ -666,7 +684,7 @@ function evaluate(candles: Candle[], levels: number[], manual: number[] = levels
     for (const s of kept) state.push({ t, side: s.side, level: s.level });
     while (state.length && t - state[0].t > 4 * COOLDOWN_MS) state.shift(); // forget old entries
     if (!track || !blocked) {
-      if (track) addTrackItems(track, kept, raw.breakItems, t);
+      if (track) addTrackItems(track, kept, BREAK_TRADES ? raw.breakItems : [], t);
       return [...kept.map((x) => x.text), ...raw.breaks];
     }
     // v9.2 trade gate: setups first, then level breaks (same order as before)
@@ -682,12 +700,26 @@ function evaluate(candles: Candle[], levels: number[], manual: number[] = levels
         gateBlock(it, g, blocked);
         continue;
       }
+      const nv = newsGate(it); // v9.6: first 15 min after big news / against the news bias = note only
+      if (nv) {
+        newsShadow(it, blocked);
+        out.push(`${nv}\n\n${s.text}`);
+        continue;
+      }
       out.push(withNote(s.text, g));
       track.push(it);
     }
     for (const b of raw.breakPairs) {
       if (!b.item) {
         out.push(b.text); // no trade idea (stop too far): information only, never gated
+        continue;
+      }
+      if (!BREAK_TRADES) {
+        // v9.6: a 5m break is a note (wait for the retest); its plan is still followed silently so it keeps being scored
+        b.item.shadow = true;
+        b.item.desc = `[note] ${b.item.desc}`;
+        blocked.push(b.item);
+        out.push(b.text);
         continue;
       }
       const g = gateCheck(b.item, track);
@@ -698,6 +730,12 @@ function evaluate(candles: Candle[], levels: number[], manual: number[] = levels
       }
       if (g.verdict === "block") {
         gateBlock(b.item, g, blocked);
+        continue;
+      }
+      const nb = newsGate(b.item);
+      if (nb) {
+        newsShadow(b.item, blocked);
+        out.push(`${nb}\n\n${b.text}`);
         continue;
       }
       out.push(withNote(b.text, g));
@@ -716,7 +754,7 @@ function evaluate(candles: Candle[], levels: number[], manual: number[] = levels
     for (const s of kept) sent.push({ k, s });
     cur = { setups: kept, breaks: raw.breaks, breakItems: raw.breakItems, breakPairs: raw.breakPairs };
   }
-  if (track) addTrackItems(track, cur.setups, cur.breakItems, candles[n - 1].t);
+  if (track) addTrackItems(track, cur.setups, BREAK_TRADES ? cur.breakItems : [], candles[n - 1].t);
   return [...cur.setups.map((x) => x.text), ...cur.breaks];
 }
 
@@ -2013,6 +2051,12 @@ function smcOnCandle(candles: Candle[], i: number, msgs: string[], track: TrackI
           continue;
         }
         text = withNote(text, g);
+        const nv = newsGate(x.item);
+        if (nv) {
+          newsShadow(x.item, blocked);
+          out = [...out, `${nv}\n\n${x.text}`];
+          continue;
+        }
       }
       out = [...out, text];
       track.push(x.item);
@@ -2057,9 +2101,140 @@ function smcSummaryText(all: string[][], rows: string[][]): string {
 }
 
 // One new closed candle: follow earlier alerts with it first, then look for new alerts and start following them. Returns the alert texts.
+// ---- v9.6 news bias: ForexFactory weekly calendar (high-impact USD only). The feed has time, forecast and previous, not the actual
+// figure, so the market's own 15-minute reaction is used as the outcome.
+const NEWS_ON = (Bun.env.NEWS_BIAS ?? "1") !== "0";
+const NEWS_URL = Bun.env.NEWS_URL ?? "https://nfs.faireconomy.media/ff_calendar_thisweek.json";
+const NEWS_PRE_MIN = 15; // heads-up this many minutes before the release
+const NEWS_SET_MIN = 15; // the bias is read from the move this many minutes after the release
+const NEWS_HOLD_MIN = Math.max(NEWS_SET_MIN + 5, Number(Bun.env.NEWS_HOLD_MIN ?? "120") || 120); // bias window, minutes after the release
+const NEWS_MIN_MOVE = Number(Bun.env.NEWS_MIN_MOVE ?? "5") || 5; // pts the reaction must move to set a bias
+const NEWS_REFRESH_MS = 3600_000;
+type NewsEv = { t: number; name: string; lines: string[]; warned?: boolean; set?: boolean; bias?: number; pre?: number; cleared?: boolean; ended?: boolean };
+const newsEvents = new Map<number, NewsEv>();
+let newsFetched = 0;
+
+async function newsRefresh() {
+  if (!NEWS_ON || Date.now() - newsFetched < NEWS_REFRESH_MS) return;
+  newsFetched = Date.now();
+  try {
+    const r = await fetch(NEWS_URL, { headers: { "User-Agent": "Mozilla/5.0 (gold-alert-bot)" }, signal: AbortSignal.timeout(15_000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const rows = (await r.json()) as { title?: string; country?: string; date?: string; impact?: string; forecast?: string; previous?: string }[];
+    const fresh = new Map<number, { titles: string[]; lines: string[] }>();
+    for (const x of Array.isArray(rows) ? rows : []) {
+      if (x.country !== "USD" || x.impact !== "High" || !x.date || !x.title) continue;
+      const t = Date.parse(x.date);
+      if (!Number.isFinite(t)) continue;
+      const fc = [x.forecast ? `forecast ${x.forecast}` : "", x.previous ? `previous ${x.previous}` : ""].filter(Boolean).join(", ");
+      const g = fresh.get(t) ?? { titles: [], lines: [] };
+      g.titles.push(x.title);
+      g.lines.push(`${x.title}${fc ? ` (${fc})` : ""}`);
+      fresh.set(t, g);
+    }
+    for (const [t, g] of fresh) {
+      const name = g.titles.length > 1 ? `${g.titles[0]} +${g.titles.length - 1} more` : g.titles[0];
+      const e = newsEvents.get(t);
+      if (e) Object.assign(e, { name, lines: g.lines });
+      else newsEvents.set(t, { t, name, lines: g.lines });
+    }
+    for (const t of [...newsEvents.keys()]) if (t < Date.now() - 86400_000) newsEvents.delete(t);
+    console.log(`NEWS high-impact USD this week: ${[...fresh].map(([t, g]) => `${local(t)} ${new Date(t).toISOString().slice(5, 10)} ${g.titles[0]}`).join(" | ") || "none"}`);
+  } catch (e) {
+    console.log("NEWS calendar fetch failed (retry in 10 min):", scrub(e));
+    newsFetched = Date.now() - NEWS_REFRESH_MS + 600_000;
+  }
+}
+
+type NewsState = { kind: "spike"; name: string; setAt: number } | { kind: "bias"; name: string; bias: number; until: number };
+// t = candle start; the candle's close time decides
+function newsState(t: number): NewsState | null {
+  if (!NEWS_ON) return null;
+  const close = t + CANDLE_MIN * 60_000;
+  for (const e of newsEvents.values()) {
+    const setAt = e.t + NEWS_SET_MIN * 60_000;
+    const until = e.t + NEWS_HOLD_MIN * 60_000;
+    if (close >= e.t && close < setAt) return { kind: "spike", name: e.name, setAt };
+    if (e.set && e.bias && !e.cleared && close >= setAt && close < until) return { kind: "bias", name: e.name, bias: e.bias, until };
+  }
+  return null;
+}
+function newsBonus(side: "BUY" | "SELL", t: number): number {
+  const st = newsState(t);
+  return st && st.kind === "bias" && st.bias === (side === "BUY" ? 1 : -1) ? 1 : 0;
+}
+// null = trade as normal; otherwise the "note only" line that goes on top of the alert
+function newsGate(it: TrackItem): string | null {
+  const st = newsState(it.t);
+  if (!st) return null;
+  if (st.kind === "spike") return `📰 ${B("NOTE ONLY, NOT A TRADE")}: big USD news (${st.name}) just came out. The news bias is set at ${B(local(st.setAt))} Dubai.`;
+  if (st.bias !== (it.side === "BUY" ? 1 : -1)) return `📰 ${B("NOTE ONLY, NOT A TRADE")}: this ${it.side} is against the news bias (${st.bias > 0 ? "BUY" : "SELL"} until ${B(local(st.until))} Dubai).`;
+  return null;
+}
+function newsShadow(it: TrackItem, blocked: TrackItem[]) {
+  console.log(`NEWS NOTE ${it.type} ${it.side} ${f1(it.level)} entry ${f1(it.plan.entry)}`);
+  it.shadow = true;
+  it.desc = `[news] ${it.desc}`;
+  blocked.push(it);
+}
+// heads-up, bias set / cancelled / over: runs on every closed 5m candle, before the alerts of that candle
+function newsOnCandle(candles: Candle[], i: number): string[] {
+  if (!NEWS_ON) return [];
+  const c = candles[i];
+  const close = c.t + CANDLE_MIN * 60_000;
+  const msgs: string[] = [];
+  for (const e of newsEvents.values()) {
+    const mins = Math.round((e.t - close) / 60_000);
+    const setAt = e.t + NEWS_SET_MIN * 60_000;
+    const until = e.t + NEWS_HOLD_MIN * 60_000;
+    if (!e.warned && mins > 0 && mins <= NEWS_PRE_MIN) {
+      e.warned = true;
+      msgs.push(
+        [
+          `📰 ${B("HIGH-IMPACT USD NEWS")} in ${B(`${mins} min`)} (${B(local(e.t))} Dubai)`,
+          ...e.lines.map((l) => `• ${l}`),
+          "",
+          "Expect sharp spikes both ways. Alerts in the first 15 min after the release are notes only; then the bot sets a news bias from how gold reacts.",
+        ].join("\n"),
+      );
+    }
+    if (!e.set && close >= setAt && close < until) {
+      e.set = true;
+      let before: Candle | undefined;
+      for (let k = i; k >= 0; k--) if (candles[k].t + CANDLE_MIN * 60_000 <= e.t) { before = candles[k]; break; }
+      if (!before) { e.bias = 0; continue; }
+      e.pre = before.c;
+      const move = c.c - before.c;
+      const after = Math.round((close - e.t) / 60_000);
+      e.bias = Math.abs(move) >= NEWS_MIN_MOVE ? (move > 0 ? 1 : -1) : 0;
+      console.log(`NEWS BIAS ${e.name}: ${f1(before.c)} -> ${f1(c.c)} (${f1(move)}) = ${e.bias}`);
+      if (e.bias)
+        msgs.push(
+          [
+            `📰 ${B(`NEWS BIAS: ${e.bias > 0 ? "BUY" : "SELL"}`)} — GOLD (${SYMBOL})`,
+            `After ${e.name}, gold ${e.bias > 0 ? "rose" : "fell"} ${B(f1(Math.abs(move)))} pts in ${after} min (${B(f1(before.c))} → ${B(f1(c.c))}).`,
+            "",
+            `Until ${B(local(until))} Dubai: ${e.bias > 0 ? "BUY" : "SELL"} setups come as trades, ${e.bias > 0 ? "SELL" : "BUY"} setups as notes only.`,
+            `Cancelled if gold closes back ${e.bias > 0 ? "below" : "above"} ${B(f1(before.c))}.`,
+          ].join("\n"),
+        );
+      else msgs.push(`📰 No clear reaction to ${e.name}: gold moved ${B(f1(move))} pts in ${after} min. No news bias, alerts are back to normal.`);
+    } else if (e.set && e.bias && !e.cleared && !e.ended && e.pre !== undefined && close < until && (e.bias > 0 ? c.c < e.pre : c.c > e.pre)) {
+      e.cleared = true;
+      msgs.push(`📰 News bias ${B("CANCELLED")}: gold closed back ${e.bias > 0 ? "below" : "above"} ${B(f1(e.pre))}, the pre-news price. Alerts are back to normal.`);
+    } else if (e.set && e.bias && !e.cleared && !e.ended && close >= until) {
+      e.ended = true;
+      msgs.push(`📰 News window over (${e.name}). Alerts are back to normal.`);
+    }
+  }
+  return msgs;
+}
+
 async function handleCandle(candles: Candle[], i: number, levels: number[], manual: number[]): Promise<string[]> {
   const c = candles[i];
   console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`); // reference only, never sent to Telegram
+  await newsRefresh(); // v9.6 (hourly, never throws)
+  for (const m of newsOnCandle(candles, i)) await notify(m);
   const done = trackResolve(c);
   const track: TrackItem[] = [];
   const blocked: TrackItem[] = []; // v9.2: alerts the trade gate stopped (followed silently for alert_log_blocked.csv)
@@ -2169,7 +2344,8 @@ async function main() {
   for (const c of candles) trackResolve(c); // alerts left open by a restart are followed with the candles fetched now
   takeTrackEvents(); // v9.3: what happened while the bot was down is logged, not announced
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
-  await notify(`Bot v9.5 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await newsRefresh();
+  await notify(`Bot v9.6 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${loadLevels().join(", ")} + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   void earlyLoop();
   let fails = 0;
   let quiet = 0;
@@ -2230,7 +2406,7 @@ async function main() {
   }
 }
 
-export { sideHead, sideBig, smcMsgSide, setupText, smcText, levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+export { newsEvents, newsOnCandle, newsGate, newsState, planScore, sideHead, sideBig, smcMsgSide, setupText, smcText, levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
 
 if (import.meta.main) {
   for (;;) {
