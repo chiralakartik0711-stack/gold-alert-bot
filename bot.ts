@@ -17,6 +17,7 @@
 // v8.7: candle-close alerts for 1-hour, 4-hour and daily candles with Open / High / Low / Close (daily also shows the new day's opening price). HTF_ALERTS=0 turns them off, HTF_FRAMES="1h,4h,1d".
 // v8.8: level-break alerts (5m ⬆/⬇ and early ⚡ 1m) use the same clean card as BUY / SELL: what happened, trade idea, score, trend note, bold numbers. Score is logged for them too.
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
+// v9.8: private "Place trade" button (trade.ts): every accepted alert is also offered in a separate Telegram bot with one tap to send the order, with stop and target, to a MetaApi DEMO account (0.5% risk). Off until TRADE_* variables are set; refuses non-demo accounts.
 // v9.7.1: Telegram sends are retried twice after a dropped connection (alerts were being lost on ECONNRESET).
 // v9.7 (from the 8-11 Dec logs): LIVE = setup stop never tighter than STOP_FLOOR_K x ATR (default 0.6; tighter stops won 31%). OPT-IN (default OFF): take profit capped at
 //       TP_CAP_R x risk (a candle-by-candle replay of 8-11 Dec gave -0.04R/trade for a 1.5R cap, 90% CI -0.09..+0.02, so no proof; set TP_CAP_R=1.5 to try); the high / low of the last two completed UTC days added to your manual
@@ -61,6 +62,7 @@
 // Optional: LEVELS="3647,3654.5,3660.3,3670,3676,3684,3704.5"  STATUS_EVERY=1 (0 = alerts only, 12 = hourly)
 
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { tradeInit, tradeOffer } from "./trade";
 
 const SYMBOL = "XAU/USD";
 const INTERVAL = "5min";
@@ -2357,7 +2359,9 @@ async function handleCandle(candles: Candle[], i: number, levels: number[], manu
   let msgs = evaluate(candles.slice(0, i + 1), levels, manual, sentState, track, gate);
   msgs = smcOnCandle(candles, i, msgs, track, gate); // v8.3: flags + tag line on existing alerts, new alert types. Never throws.
   for (const it of [...track, ...blocked]) if (!it.tags) it.tags = shadowTags(it, candles, i); // v9.7 shadow tags (CSV only)
+  const nOpen = trackOpen.length;
   trackAdd(track, c.t + CANDLE_MIN * 60_000);
+  for (const a of trackOpen.slice(nOpen)) if (!a.shadow && a.plan) void tradeOffer({ id: a.id, type: a.type, side: a.side, desc: a.desc, level: a.level, t: a.t, limit: a.limit, plan: { entry: a.plan.entry, sl: a.plan.sl, tp: a.plan.tp, risk: a.plan.risk, rr: a.plan.rr, score: a.plan.score } }); // v9.8: private one-tap trade offer (demo), never blocks alerts
   trackAdd(blocked, c.t + CANDLE_MIN * 60_000);
   for (const e of takeTrackEvents()) await notify(eventText(e)); // v9.3: +1R reached / back at breakeven
   if (RESULT_ALERTS || TRACK_NOTIFY) for (const d of done) if (!d.a.shadow) await notify(resultText(d), RESULT_ALERTS); // v9.3: TP / SL hit to the group
@@ -2461,7 +2465,8 @@ async function main() {
   takeTrackEvents(); // v9.3: what happened while the bot was down is logged, not announced
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
   await newsRefresh();
-  await notify(`Bot v9.7.1 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.8 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  void tradeInit().catch((e) => console.log("tradeInit:", scrub(e)));
   void earlyLoop();
   let fails = 0;
   let quiet = 0;

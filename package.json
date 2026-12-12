@@ -1,6 +1,8 @@
 {
   "name": "gold-alert-bot",
-  "version": "9.7.1",
+  "version": "9.8.0",
   "private": true,
-  "scripts": { "start": "bun run bot.ts" }
+  "scripts": {
+    "start": "bun run bot.ts"
+  }
 }
