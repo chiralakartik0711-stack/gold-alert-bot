@@ -63,6 +63,7 @@
 
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tradeInit, tradeOffer } from "./trade";
+import { archiveStart } from "./archive";
 
 const SYMBOL = "XAU/USD";
 const INTERVAL = "5min";
@@ -2467,6 +2468,8 @@ async function main() {
   await newsRefresh();
   await notify(`Bot v9.8 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   void tradeInit().catch((e) => console.log("tradeInit:", scrub(e)));
+  // v9.8.1: copy the CSV logs and the demo account's broker deals into the Neon archive (off unless ARCHIVE_DB_URL is set)
+  archiveStart([{ kind: "gold_alert", path: TRACK_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_alert_blocked", path: TRACK_BLOCKED_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_button", path: (existsSync("/data") ? "/data/" : "") + "trade_log.csv", idCols: [0, 1], tsCol: 0 }]);
   void earlyLoop();
   let fails = 0;
   let quiet = 0;
