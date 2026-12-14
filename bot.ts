@@ -18,6 +18,7 @@
 // v8.8: level-break alerts (5m ⬆/⬇ and early ⚡ 1m) use the same clean card as BUY / SELL: what happened, trade idea, score, trend note, bold numbers. Score is logged for them too.
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
 // v9.8: private "Place trade" button (trade.ts): every accepted alert is also offered in a separate Telegram bot with one tap to send the order, with stop and target, to a MetaApi DEMO account (0.5% risk). Off until TRADE_* variables are set; refuses non-demo accounts.
+// v9.9: profit protection for button trades (trade.ts): at +1R close 50% and move SL to breakeven, then trail SL behind each new 5-minute swing. Telegram note on every move. TRAIL_ON=0 turns it off.
 // v9.7.1: Telegram sends are retried twice after a dropped connection (alerts were being lost on ECONNRESET).
 // v9.7 (from the 8-11 Dec logs): LIVE = setup stop never tighter than STOP_FLOOR_K x ATR (default 0.6; tighter stops won 31%). OPT-IN (default OFF): take profit capped at
 //       TP_CAP_R x risk (a candle-by-candle replay of 8-11 Dec gave -0.04R/trade for a 1.5R cap, 90% CI -0.09..+0.02, so no proof; set TP_CAP_R=1.5 to try); the high / low of the last two completed UTC days added to your manual

@@ -4,7 +4,7 @@
 // Env: TRADE_BOT_TOKEN, TRADE_CHAT_ID (your private chat id; only taps from it are accepted), TRADE_ACCOUNT_ID (MetaApi id of the DEMO account),
 //      TRADE_REGION (default METAAPI_REGION), TRADE_SYMBOLS (default XAUUSDm,XAUUSD), TRADE_RISK_PCT (0.5), TRADE_MAX_LOT (1), TRADE_OFFER_MIN (15),
 //      TRADE_MAX_SLIP_R (0.4: refuse if price is already this many R away from the planned entry), TRADE_MAX_OPEN (5 positions from this button)
-import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 export type OfferItem = { id: string; type: string; side: "BUY" | "SELL"; desc: string; level: number; t: number; limit?: boolean; plan: { entry: number; sl: number; tp: number; risk: number; rr: number; score?: number } };
 
@@ -159,6 +159,7 @@ export async function tradeInit(): Promise<void> {
     ready = true;
     await tg("sendMessage", { chat_id: CHAT, parse_mode: "HTML", text: `✅ Trade button ready (DEMO ${info.server ?? ""}). Balance ${B(f2(+info.balance) + " " + info.currency)}. Risk ${B(RISK_PCT + "%")} per trade, max ${MAX_LOT} lot, offers valid ${OFFER_MIN} min.` });
   } catch (e) { console.log("Trade button init failed:", scrub(e)); await tg("sendMessage", { chat_id: CHAT, text: `⚠ Trade button could not start: ${scrub(e)}` }).catch(() => {}); return; }
+  trailStart();
   void (async () => {
     let offset = 0;
     for (;;) {
@@ -167,6 +168,146 @@ export async function tradeInit(): Promise<void> {
         if (!r?.ok) { await sleep(5000); continue; }
         for (const u of r.result) { offset = u.update_id + 1; if (u.callback_query) await onTap(u.callback_query).catch((e) => console.log("tap error:", scrub(e))); }
       } catch (e) { console.log("Trade poll error:", scrub(e)); await sleep(5000); }
+    }
+  })();
+}
+
+// ───────────────────────── v9.9: profit protection for button trades ─────────────────────────
+// Watches every open position whose comment starts with "gb-" (placed by the button) on the DEMO account.
+//  Stage 0 → 1: once price is TRAIL_BE_R (1.0) R in profit, close TRAIL_PARTIAL_PCT (50%) and move the stop to entry + spread (breakeven).
+//  Stage 1:     trail the stop behind the last confirmed 5-minute swing low (BUY) / swing high (SELL), minus a small buffer.
+// The stop only ever moves in the trade's favour; the target is left as it is. All moves are sent to the private trade chat.
+// Env: TRAIL_ON (1), TRAIL_BE_R (1.0), TRAIL_PARTIAL_PCT (50), TRAIL_POLL_SEC (15), TRAIL_SWING_BARS (2), TRAIL_BUF (0.30 price units beyond the swing)
+const TRAIL_ON = env("TRAIL_ON", "1") !== "0";
+const BE_R = Number(env("TRAIL_BE_R", "1")) || 1;
+const PART_PCT = Math.min(90, Math.max(0, Number(env("TRAIL_PARTIAL_PCT", "50")) || 0));
+const POLL_SEC = Math.max(5, Number(env("TRAIL_POLL_SEC", "15")) || 15);
+const SWING_N = Math.max(1, Number(env("TRAIL_SWING_BARS", "2")) || 2);
+const TRAIL_BUF = Number(env("TRAIL_BUF", "0.3")) || 0.3;
+const STATE = (existsSync("/data") ? "/data/" : "") + "trail_state.json";
+const SL_LOG = (existsSync("/data") ? "/data/" : "") + "sl_log.csv";
+
+type Bar = { t: number; o: number; h: number; l: number; c: number };
+type TState = { risk: number; stage: number; vol0: number; sl0: number };
+
+// Pure helpers (tested)
+// Most recent confirmed fractal swing (n bars each side) among closed bars that opened at/after `since`.
+export function lastSwing(bars: Bar[], side: "BUY" | "SELL", n = SWING_N, since = 0): number | null {
+  for (let i = bars.length - 1 - n; i >= n; i--) {
+    if (bars[i].t < since) break;
+    let ok = true;
+    for (let k = 1; k <= n && ok; k++) {
+      if (side === "BUY") ok = bars[i].l < bars[i - k].l && bars[i].l <= bars[i + k].l;
+      else ok = bars[i].h > bars[i - k].h && bars[i].h >= bars[i + k].h;
+    }
+    if (ok) return side === "BUY" ? bars[i].l : bars[i].h;
+  }
+  return null;
+}
+// Decide what to do with one position. Returns null when nothing should change.
+export function trailDecision(a: { side: "BUY" | "SELL"; open: number; price: number; sl: number; st: TState; swing: number | null; spread: number; minDist: number; buf?: number }):
+  | { kind: "be"; sl: number }
+  | { kind: "trail"; sl: number }
+  | null {
+  const dir = a.side === "BUY" ? 1 : -1, buf = a.buf ?? TRAIL_BUF;
+  const r = a.st.risk > 0 ? (a.price - a.open) * dir / a.st.risk : 0;
+  const better = (x: number) => !a.sl || (x - a.sl) * dir > Math.max(0.05, a.spread * 0.25); // only forward, ignore tiny nudges
+  const room = (x: number) => (a.price - x) * dir >= a.minDist; // broker minimum distance from current price
+  if (a.st.stage === 0) {
+    if (r < BE_R) return null;
+    const be = +(a.open + dir * Math.max(a.spread, 0.05)).toFixed(3);
+    return better(be) && room(be) ? { kind: "be", sl: be } : null;
+  }
+  if (a.swing == null) return null;
+  const cand = +(a.swing - dir * (buf + a.spread)).toFixed(3);
+  if ((cand - a.open) * dir <= 0) return null; // never trail back below breakeven
+  return better(cand) && room(cand) ? { kind: "trail", sl: cand } : null;
+}
+
+function loadState(): Record<string, TState> { try { return JSON.parse(readFileSync(STATE, "utf8")); } catch { return {}; } }
+function saveState(s: Record<string, TState>) { try { writeFileSync(STATE, JSON.stringify(s)); } catch (e) { console.log("trail state save failed:", scrub(e)); } }
+
+let barsCache: { at: number; bars: Bar[] } = { at: 0, bars: [] };
+async function bars5m(): Promise<Bar[]> {
+  if (Date.now() - barsCache.at < 60_000 && barsCache.bars.length) return barsCache.bars;
+  const url = `https://mt-market-data-client-api-v1.${REGION}.agiliumtrade.ai/users/current/accounts/${ACC}/historical-market-data/symbols/${encodeURIComponent(symbol)}/timeframes/5m/candles?limit=60`;
+  const r = await fetch(url, { headers: { "auth-token": MA_TOKEN, Accept: "application/json" }, signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error(`candles HTTP ${r.status}`);
+  const arr: any[] = await r.json();
+  const now = Date.now();
+  const rows = arr.map((v) => ({ t: Date.parse(v.time), o: +v.open, h: +v.high, l: +v.low, c: +v.close }))
+    .filter((x) => isFinite(x.t) && isFinite(x.l) && x.t + 5 * 60_000 <= now) // closed bars only
+    .sort((a, b) => a.t - b.t);
+  barsCache = { at: now, bars: rows };
+  return rows;
+}
+
+async function trailTick(state: Record<string, TState>) {
+  const pos = ((await ma("/positions")) as any[]).filter((p) => String(p.comment ?? "").startsWith("gb-"));
+  const live = new Set(pos.map((p) => String(p.id)));
+  let dirty = false;
+  for (const k of Object.keys(state)) if (!live.has(k)) { delete state[k]; dirty = true; }
+  if (!pos.length) { if (dirty) saveState(state); return; }
+  if (!symbol) { for (const s of SYMS) { try { await ma(`/symbols/${s}/specification`); symbol = s; break; } catch { /* next */ } } if (!symbol) return; }
+  const spec = await ma(`/symbols/${symbol}/specification`);
+  const px = await ma(`/symbols/${symbol}/current-price`);
+  const spread = Math.abs(+px.ask - +px.bid) || 0;
+  const point = +spec.point || Math.pow(10, -(+spec.digits || 3));
+  const minDist = Math.max((+spec.stopsLevel || 0) * point, spread * 1.5);
+  let bars: Bar[] = [];
+  for (const p of pos) {
+    const id = String(p.id), side: "BUY" | "SELL" = String(p.type).includes("BUY") ? "BUY" : "SELL", dir = side === "BUY" ? 1 : -1;
+    const open = +p.openPrice, sl = +p.stopLoss || 0, tp = +p.takeProfit || 0, vol = +p.volume;
+    const price = side === "BUY" ? +px.bid : +px.ask; // price the position would close at
+    let st = state[id];
+    if (!st) {
+      const risk = sl ? (open - sl) * dir : 0;
+      // If the stop is already at/past entry (e.g. after a restart without the state file), treat it as stage 1.
+      st = state[id] = { risk: risk > 0 ? risk : Math.abs(tp - open) / 2 || 5, stage: risk > 0 ? 0 : 1, vol0: vol, sl0: sl };
+      dirty = true;
+    }
+    let swing: number | null = null;
+    if (st.stage >= 1) { if (!bars.length) bars = await bars5m().catch(() => []); swing = lastSwing(bars, side, SWING_N, Date.parse(p.time ?? "") - 5 * 60_000 || 0); }
+    const d = trailDecision({ side, open, price, sl, st, swing, spread, minDist });
+    if (!d) continue;
+    const lines: string[] = [];
+    if (d.kind === "be") {
+      const step = +spec.volumeStep || 0.01, minV = +spec.minVolume || 0.01;
+      let part = Math.floor(vol * PART_PCT / 100 / step + 1e-9) * step; part = Math.round(part * 1e6) / 1e6;
+      if (PART_PCT > 0 && part >= minV && vol - part >= minV - 1e-9) {
+        const r = await ma("/trade", { method: "POST", body: JSON.stringify({ actionType: "POSITION_PARTIAL", positionId: id, volume: part }) }).catch((e) => ({ stringCode: "ERR", message: scrub(e) }));
+        const ok = /DONE/.test(String(r.stringCode ?? ""));
+        lines.push(ok ? `💰 Booked ${B(part)} lots (${PART_PCT}%) at ~${B(f2(price))}` : `⚠ Partial close failed: ${r.stringCode ?? ""} ${r.message ?? ""}`.trim());
+        appendFileSync(SL_LOG, [new Date().toISOString(), id, side, "partial", part, price, sl, "", r.stringCode].join(",") + "\n");
+      } else if (PART_PCT > 0) lines.push(`ℹ Lot ${vol} is too small to split, whole position kept.`);
+    }
+    const r = await ma("/trade", { method: "POST", body: JSON.stringify({ actionType: "POSITION_MODIFY", positionId: id, stopLoss: d.sl, ...(tp ? { takeProfit: tp } : {}) }) }).catch((e) => ({ stringCode: "ERR", message: scrub(e) }));
+    const ok = /DONE/.test(String(r.stringCode ?? ""));
+    appendFileSync(SL_LOG, [new Date().toISOString(), id, side, d.kind, vol, price, sl, d.sl, r.stringCode].join(",") + "\n");
+    if (ok) {
+      if (d.kind === "be") st.stage = 1;
+      dirty = true;
+      const locked = (d.sl - open) * dir;
+      lines.push(d.kind === "be"
+        ? `🛡 Stop moved to ${B("breakeven")} ${B(f2(d.sl))} — this trade can no longer lose.`
+        : `📈 Trailing stop ${B(f2(sl))} → ${B(f2(d.sl))} (behind last 5m swing). Locked ${B("+" + f2(locked))} pts.`);
+    } else lines.push(`⚠ Stop move to ${f2(d.sl)} failed: ${r.stringCode ?? ""} ${r.message ?? ""}`.trim());
+    await tg("sendMessage", { chat_id: CHAT, parse_mode: "HTML", text: `${side === "BUY" ? "🟢" : "🔴"} ${B(side)} ${symbol} #${id} (entry ${f2(open)}, price ${f2(price)}, TP ${tp ? f2(tp) : "-"})\n${lines.join("\n")}` }).catch(() => {});
+  }
+  if (dirty) saveState(state);
+}
+
+export function trailStart() {
+  if (!TRAIL_ON || !ready) { console.log(`Trailing stop: off (${!TRAIL_ON ? "TRAIL_ON=0" : "trade button not ready"})`); return; }
+  if (!existsSync(SL_LOG)) writeFileSync(SL_LOG, "utc,position_id,side,action,volume,price,old_sl,new_sl,code\n");
+  const state = loadState();
+  console.log(`Trailing stop: on (BE at ${BE_R}R, close ${PART_PCT}%, swing trail ${SWING_N} bars, poll ${POLL_SEC}s)`);
+  void tg("sendMessage", { chat_id: CHAT, parse_mode: "HTML", text: `🛡 Profit protection ON for button trades: at ${B("+" + BE_R + "R")} close ${B(PART_PCT + "%")} and move SL to breakeven, then trail SL behind each new 5-minute swing.` }).catch(() => {});
+  void (async () => {
+    let errs = 0;
+    for (;;) {
+      try { await trailTick(state); errs = 0; } catch (e) { if (++errs <= 3 || errs % 20 === 0) console.log("trail error:", scrub(e)); }
+      await sleep(POLL_SEC * 1000);
     }
   })();
 }
