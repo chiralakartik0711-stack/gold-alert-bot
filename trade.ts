@@ -87,6 +87,17 @@ export function slipCheck(side: "BUY" | "SELL", price: number, p: { entry: numbe
   return null;
 }
 
+// v9.8.2: a resting limit only works while price is still on the far side of the entry. If price has already reached
+// the entry zone, MT5 rejects the limit (TRADE_RETCODE_INVALID_PRICE), so take it at market when there is still room to the stop.
+export function limitMode(side: "BUY" | "SELL", price: number, p: { entry: number; sl: number; tp: number; risk: number }, buf = 0): { mode: "limit" | "market" } | { skip: string } {
+  const dir = side === "BUY" ? 1 : -1;
+  if ((price - p.entry) * dir > buf) return { mode: "limit" }; // BUY: ask still above entry / SELL: bid still below entry
+  if ((price - p.sl) * dir <= 0) return { skip: "price is already beyond the stop" };
+  if ((p.tp - price) * dir <= 0) return { skip: "price is already beyond the target" };
+  if ((price - p.sl) * dir < 0.3 * p.risk) return { skip: "price is too close to the stop, the setup is used up" };
+  return { mode: "market" };
+}
+
 async function place(o: Offer): Promise<string> {
   const it = o.it, p = it.plan, buy = it.side === "BUY";
   const info = await ma("/account-information");
@@ -97,21 +108,26 @@ async function place(o: Offer): Promise<string> {
   const px = await ma(`/symbols/${symbol}/current-price`);
   const price = buy ? +px.ask : +px.bid;
   if (!isFinite(price)) throw new Error("no current price");
-  let dist = Math.abs(price - p.sl);
-  if (it.limit) { dist = Math.abs(p.entry - p.sl); }
-  else { const why = slipCheck(it.side, price, p); if (why) return `⛔ Not placed: ${why} (price ${f2(price)}).`; }
+  let useLimit = !!it.limit;
+  if (useLimit) {
+    const spread = Math.abs(+px.ask - +px.bid) || 0;
+    const m = limitMode(it.side, price, p, spread);
+    if ("skip" in m) return `⛔ Not placed: ${m.skip} (price ${f2(price)}).`;
+    useLimit = m.mode === "limit";
+  } else { const why = slipCheck(it.side, price, p); if (why) return `⛔ Not placed: ${why} (price ${f2(price)}).`; }
+  const dist = useLimit ? Math.abs(p.entry - p.sl) : Math.abs(price - p.sl);
   const open = await ma("/positions").catch(() => []);
   if ((open as any[]).filter((x) => String(x.comment ?? "").startsWith("gb-")).length >= MAX_OPEN) return `⛔ Not placed: ${MAX_OPEN} button trades are already open.`;
   const rate = +info.accountCurrencyExchangeRate || (String(info.currency).toUpperCase() === "USC" ? 0.01 : 1);
   const { lots, riskAcct } = lotsFor(+info.balance, RISK_PCT, dist, +spec.contractSize || 100, rate, { minVolume: +spec.minVolume || 0.01, maxVolume: +spec.maxVolume || 100, volumeStep: +spec.volumeStep || 0.01 });
   if (!lots) return `⛔ Not placed: risk ${RISK_PCT}% (${f2(riskAcct)} ${info.currency}) is below the minimum lot at this stop distance (${f2(dist)}).`;
-  const body: any = { actionType: it.limit ? (buy ? "ORDER_TYPE_BUY_LIMIT" : "ORDER_TYPE_SELL_LIMIT") : (buy ? "ORDER_TYPE_BUY" : "ORDER_TYPE_SELL"), symbol, volume: lots, stopLoss: p.sl, takeProfit: p.tp, comment: `gb-${it.id}`.slice(0, 30) };
-  if (it.limit) { body.openPrice = p.entry; body.expiration = { type: "ORDER_TIME_SPECIFIED", time: new Date(Date.now() + 60 * 60_000).toISOString() }; }
+  const body: any = { actionType: useLimit ? (buy ? "ORDER_TYPE_BUY_LIMIT" : "ORDER_TYPE_SELL_LIMIT") : (buy ? "ORDER_TYPE_BUY" : "ORDER_TYPE_SELL"), symbol, volume: lots, stopLoss: p.sl, takeProfit: p.tp, comment: `gb-${it.id}`.slice(0, 30) };
+  if (useLimit) { body.openPrice = p.entry; body.expiration = { type: "ORDER_TIME_SPECIFIED", time: new Date(Date.now() + 60 * 60_000).toISOString() }; }
   const r = await ma("/trade", { method: "POST", body: JSON.stringify(body) });
   const okCode = /DONE|PLACED/.test(String(r.stringCode ?? ""));
   appendFileSync(LOG, [new Date().toISOString(), it.id, it.side, it.type, symbol, lots, price, p.sl, p.tp, r.stringCode, r.orderId ?? "", r.positionId ?? ""].join(",") + "\n");
   if (!okCode) return `⛔ Broker said no: ${r.stringCode ?? ""} ${r.message ?? ""}`.trim();
-  return `✅ ${it.limit ? "LIMIT ORDER PLACED" : "TRADE PLACED"} (demo)\n${buy ? "BUY" : "SELL"} ${B(lots)} lots ${symbol} at ~${B(f2(price))}\nSL ${B(f2(p.sl))} | TP ${B(f2(p.tp))} | risk ≈ ${B(f2(riskAcct) + " " + info.currency)} (${RISK_PCT}%)\nTicket ${r.positionId ?? r.orderId ?? "?"}`;
+  return `✅ ${useLimit ? "LIMIT ORDER PLACED" : "TRADE PLACED"} (demo)${it.limit && !useLimit ? "\nPrice was already in the entry zone, so it was taken at market." : ""}\n${buy ? "BUY" : "SELL"} ${B(lots)} lots ${symbol} at ~${B(f2(price))}\nSL ${B(f2(p.sl))} | TP ${B(f2(p.tp))} | risk ≈ ${B(f2(riskAcct) + " " + info.currency)} (${RISK_PCT}%)\nTicket ${r.positionId ?? r.orderId ?? "?"}`;
 }
 
 async function onTap(cb: any) {
