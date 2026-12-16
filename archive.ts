@@ -3,6 +3,7 @@
 // Env: ARCHIVE_DB_URL (postgres URI), ARCHIVE_EVERY_MIN (20), and for deals: TRADE_ACCOUNT_ID, METAAPI_TOKEN, TRADE_REGION / METAAPI_REGION.
 // Rows are upserted by (kind, row_id): re-sending is harmless, and a row that changes later (e.g. a trade result) is updated.
 import { existsSync, readFileSync } from "node:fs";
+import { maNote, maPausedUntil } from "./maguard";
 
 export type ArchiveSrc = { kind: string; path: string; idCols: number[]; tsCol: number };
 
@@ -53,9 +54,10 @@ export function csvRows(kind: string, text: string, idCols: number[], tsCol: num
 
 async function deals(): Promise<Row[]> {
   if (!ACC || !MA_TOKEN) return [];
+  if (maPausedUntil()) return []; // v9.10/v0.4: skip while MetaApi is cooling down
   const a = new Date(Date.now() - 14 * 86400_000).toISOString(), b = new Date(Date.now() + 3600_000).toISOString();
   const r = await fetch(`https://mt-client-api-v1.${REGION}.agiliumtrade.ai/users/current/accounts/${ACC}/history-deals/time/${a}/${b}`, { headers: { "auth-token": MA_TOKEN, Accept: "application/json" }, signal: AbortSignal.timeout(25000) });
-  if (!r.ok) throw new Error(`deals HTTP ${r.status}`);
+  if (!r.ok) { maNote(r.status, "/history-deals", ACC, REGION, await r.text().catch(() => ""), r.headers.get("retry-after")); throw new Error(`deals HTTP ${r.status}`); }
   const j: any = await r.json();
   return (Array.isArray(j) ? j : j.deals ?? []).map((d: any) => ({ kind: "deal", row_id: String(d.id ?? `${d.time}|${d.positionId}|${d.type}`), ts: isoOf(d.time), data: d, raw: JSON.stringify(d) }));
 }

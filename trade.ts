@@ -5,6 +5,7 @@
 //      TRADE_REGION (default METAAPI_REGION), TRADE_SYMBOLS (default XAUUSDm,XAUUSD), TRADE_RISK_PCT (0.5), TRADE_MAX_LOT (1), TRADE_OFFER_MIN (15),
 //      TRADE_MAX_SLIP_R (0.4: refuse if price is already this many R away from the planned entry), TRADE_MAX_OPEN (5 positions from this button)
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { maNote, maPausedUntil, maPauseMsg } from "./maguard";
 
 export type OfferItem = { id: string; type: string; side: "BUY" | "SELL"; desc: string; level: number; t: number; limit?: boolean; plan: { entry: number; sl: number; tp: number; risk: number; rr: number; score?: number } };
 
@@ -36,16 +37,20 @@ async function tg(method: string, body: Record<string, unknown>): Promise<any> {
 }
 const base = () => `https://mt-client-api-v1.${REGION}.agiliumtrade.ai/users/current/accounts/${ACC}`;
 async function ma(path: string, init?: RequestInit): Promise<any> {
+  if (maPausedUntil()) throw new Error(maPauseMsg());
   const r = await fetch(base() + path, { ...init, headers: { "auth-token": MA_TOKEN, Accept: "application/json", "content-type": "application/json" }, signal: AbortSignal.timeout(25000) });
   const txt = await r.text();
   let j: any; try { j = JSON.parse(txt); } catch { j = { message: txt.slice(0, 160) }; }
+  if (!r.ok) maNote(r.status, path, ACC, REGION, txt, r.headers.get("retry-after"), (t) => tg("sendMessage", { chat_id: CHAT, text: t }));
   if (!r.ok) throw new Error(`MetaApi ${path.split("?")[0]} HTTP ${r.status}: ${j.message ?? txt.slice(0, 160)}`);
   return j;
 }
 
 type Offer = { it: OfferItem; msgId: number; state: "open" | "busy" | "done"; at: number };
 const offers = new Map<string, Offer>();
-let symbol = "", ready = false;
+const SYM_FILE = (existsSync("/data") ? "/data/" : "") + "trade_symbol.txt"; // v9.10: remember the demo gold symbol so restarts don't probe (404s count toward MetaApi's 429 block)
+let symbol = (() => { try { return readFileSync(SYM_FILE, "utf8").trim(); } catch { return ""; } })(), ready = false;
+const setSymbol = (s: string) => { symbol = s; try { writeFileSync(SYM_FILE, s); } catch { /* ignore */ } };
 
 function offerText(it: OfferItem, status = ""): string {
   const p = it.plan, buy = it.side === "BUY";
@@ -103,7 +108,7 @@ async function place(o: Offer): Promise<string> {
   const info = await ma("/account-information");
   const demo = String(info.type ?? "").toUpperCase().includes("DEMO");
   if (!demo && !ALLOW_REAL) return `🚫 Refused: the connected account is not a demo (${info.type ?? "unknown"}, ${info.server ?? ""}). No order sent.`;
-  if (!symbol) { for (const s of SYMS) { try { await ma(`/symbols/${s}/specification`); symbol = s; break; } catch { /* next */ } } if (!symbol) throw new Error("gold symbol not found on the demo account"); }
+  if (!symbol) { for (const s of SYMS) { try { await ma(`/symbols/${s}/specification`); setSymbol(s); break; } catch { /* next */ } } if (!symbol) throw new Error("gold symbol not found on the demo account"); }
   const spec = await ma(`/symbols/${symbol}/specification`);
   const px = await ma(`/symbols/${symbol}/current-price`);
   const price = buy ? +px.ask : +px.bid;
@@ -248,7 +253,7 @@ async function trailTick(state: Record<string, TState>) {
   let dirty = false;
   for (const k of Object.keys(state)) if (!live.has(k)) { delete state[k]; dirty = true; }
   if (!pos.length) { if (dirty) saveState(state); return; }
-  if (!symbol) { for (const s of SYMS) { try { await ma(`/symbols/${s}/specification`); symbol = s; break; } catch { /* next */ } } if (!symbol) return; }
+  if (!symbol) { for (const s of SYMS) { try { await ma(`/symbols/${s}/specification`); setSymbol(s); break; } catch { /* next */ } } if (!symbol) return; }
   const spec = await ma(`/symbols/${symbol}/specification`);
   const px = await ma(`/symbols/${symbol}/current-price`);
   const spread = Math.abs(+px.ask - +px.bid) || 0;
@@ -306,6 +311,7 @@ export function trailStart() {
   void (async () => {
     let errs = 0;
     for (;;) {
+      if (maPausedUntil()) { await sleep(POLL_SEC * 1000); continue; }
       try { await trailTick(state); errs = 0; } catch (e) { if (++errs <= 3 || errs % 20 === 0) console.log("trail error:", scrub(e)); }
       await sleep(POLL_SEC * 1000);
     }
