@@ -19,6 +19,10 @@
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
 // v9.8: private "Place trade" button (trade.ts): every accepted alert is also offered in a separate Telegram bot with one tap to send the order, with stop and target, to a MetaApi DEMO account (0.5% risk). Off until TRADE_* variables are set; refuses non-demo accounts.
 // v9.9: profit protection for button trades (trade.ts): at +1R close 50% and move SL to breakeven, then trail SL behind each new 5-minute swing. Telegram note on every move. TRAIL_ON=0 turns it off.
+// v9.12: FIB + LIQUIDITY TARGETS, watch only (nothing sent or traded differently). For every alert, from the last swing the SMC layer already finds:
+//        fib_depth = how deep the entry sits in that swing (0 = at the extreme in the trade's favour, 0.62-0.79 = "OTE" zone), fib_leg = swing with/against the side;
+//        two alternative take-profits are followed with the SAME entry and stop: ext = 1.272 Fibonacci extension, liq = nearest liquidity pool beyond entry
+//        (equal highs/lows, previous day / Asia high-low, or the swing extreme). CSV gets 9 END columns; the daily scorecard compares them with the real TP. FIB_WATCH=0 = off.
 // v9.11: DAY BIAS, watch only (nothing is blocked). Bias = price vs today's 02:00 Dubai open (22:00 UTC): BUY above open + band, SELL below open - band, else NEUTRAL;
 //        band = max(DAY_BIAS_MIN_PTS 5, DAY_BIAS_ATR_K 0.5 x 1h ATR). Every sent alert gets a "🧭 Day bias" line (with / against / neutral); CSV gets 3 new END columns
 //        day_bias, bias_rel, day_dist; the daily scorecard shows results with / against / neutral. DAY_BIAS=0 turns it off. (11-17 Dec: against-open alerts -14.5R, with +9.0R)
@@ -1026,7 +1030,7 @@ type SmcFlags = { in_killzone: string; swept_liq: string; at_ob: string; in_fvg:
 type SmcSent = { type: string; dir: number; t: number; key: string };
 // limit = the plan's entry is a resting limit order: the tracker waits for a fill (SMC_FILL_CANDLES) before following SL/TP (v9.0, silver bullet only)
 // shadow = blocked by the v9.2 trade gate: not sent, followed only for alert_log_blocked.csv
-type TrackItem = { type: "setup" | "break5m" | "early1m" | "sweep_choch" | "qml_retest" | "silver_bullet"; side: "BUY" | "SELL"; desc: string; level: number; plan: Plan; t: number; flags?: SmcFlags; limit?: boolean; shadow?: boolean; tags?: string; dbias?: DayBias };
+type TrackItem = { type: "setup" | "break5m" | "early1m" | "sweep_choch" | "qml_retest" | "silver_bullet"; side: "BUY" | "SELL"; desc: string; level: number; plan: Plan; t: number; flags?: SmcFlags; limit?: boolean; shadow?: boolean; tags?: string; dbias?: DayBias; fib?: FibInfo };
 type Tracked = TrackItem & { id: string; from: number; chop: number; last: number; n: number; mfe: number; mae: number; filled?: boolean; pend?: number; pendLast?: number; beAt?: number; beStop?: number };
 type Done = { a: Tracked; result: "TP" | "SL" | "SL_both" | "TIMEOUT"; exit: number; gross: number; net: number; t: number };
 
@@ -1037,7 +1041,9 @@ const V90_HEAD = OLD_HEAD + "," + FLAG_COLS.join(","); // v9.0-v9.2 header (29 c
 const BE_COLS = ["r_be", "be_state"]; // v9.3: appended at the END
 const V93_HEAD = V90_HEAD + "," + BE_COLS.join(","); // v9.3-v9.10 header (31 columns)
 const BIAS_COLS = ["day_bias", "bias_rel", "day_dist"]; // v9.11: appended at the END
-const TRACK_HEAD = V93_HEAD + "," + BIAS_COLS.join(",");
+const V911_HEAD = V93_HEAD + "," + BIAS_COLS.join(","); // v9.11 header (34 columns)
+const FIB_COLS = ["fib_depth", "fib_leg", "ext_rr", "ext_res", "ext_r", "liq_kind", "liq_rr", "liq_res", "liq_r"]; // v9.12: appended at the END
+const TRACK_HEAD = V911_HEAD + "," + FIB_COLS.join(",");
 const trackOpen: Tracked[] = [];
 // ---- v9.3 result alerts + partial-booking test ----
 const RESULT_ALERTS = (Bun.env.RESULT_ALERTS ?? "1") !== "0";
@@ -1056,7 +1062,7 @@ function beResult(d: Done): { r: number; state: "none" | "be_stop" | "ran" } {
   if (d.result === "SL" || d.result === "SL_both") return { r: d.net, state: "none" };
   return { r: BE_FRAC * BE_R + (1 - BE_FRAC) * d.gross - cost, state: "ran" };
 }
-const trackState = { seq: 0, since: 0, lastSummaryAt: 0, recent: [] as { L: number; dir: number; t: number }[], smcSent: [] as SmcSent[], locks: [] as { L: number; until: number }[], stops: [] as number[] };
+const trackState = { seq: 0, since: 0, lastSummaryAt: 0, recent: [] as { L: number; dir: number; t: number }[], smcSent: [] as SmcSent[], locks: [] as { L: number; until: number }[], stops: [] as number[], fibFollow: [] as FibFollow[] };
 
 // ---- v9.2 trade gate ----
 const GATE_ON = (Bun.env.GATE_ON ?? "1") !== "0" && TRACK_ON; // needs the tracker: it is what knows which trades are open
@@ -1110,6 +1116,153 @@ const withNote = (text: string, g: Gate, it?: TrackItem) => {
   const line = it ? dayBiasLine(it) : ""; // v9.11: watch only, never blocks
   return line ? `${out}\n\n${line}` : out;
 };
+
+// ---- v9.12 Fibonacci + liquidity targets (WATCH ONLY: logged and scored, never sent, never changes a plan) ----
+type AltT = { kind: string; tp: number; rr: number; res?: "TP" | "SL"; r?: number };
+type FibInfo = { depth: number; leg: "with" | "against" | ""; ext?: AltT; liq?: AltT };
+const FIB_ON = (Bun.env.FIB_WATCH ?? "1") !== "0";
+const FIB_EXT = Number(Bun.env.FIB_EXT ?? "1.272") || 1.272;
+function fibInfo(it: TrackItem): FibInfo | undefined {
+  if (!FIB_ON || !smcLast) return undefined;
+  try {
+    const ctx = smcLast, sw = ctx.swings;
+    if (!sw.length) return undefined;
+    const s0 = sw[sw.length - 1];
+    let other: Swing | undefined;
+    for (let i = sw.length - 2; i >= 0; i--) {
+      const s = sw[i];
+      if (s.type !== s0.type && (s0.type === "H" ? s.p < s0.p : s.p > s0.p)) { other = s; break; }
+    }
+    if (!other) return undefined;
+    const lo = Math.min(s0.p, other.p), hi = Math.max(s0.p, other.p), size = hi - lo;
+    if (!(size > 0)) return undefined;
+    const p = it.plan, buy = it.side === "BUY", d = buy ? 1 : -1;
+    const legUp = s0.type === "H";
+    const depth = buy ? (hi - p.entry) / size : (p.entry - lo) / size; // 0 = at the swing extreme on the trade's side (no pullback), 1 = the whole swing given back
+    const leg: FibInfo["leg"] = legUp === buy ? "with" : "against";
+    const alt = (kind: string, tp: number): AltT | undefined => {
+      const rr = ((tp - p.entry) * d) / p.risk;
+      return Number.isFinite(rr) && rr >= 0.3 ? { kind, tp, rr } : undefined;
+    };
+    const ext = alt("ext", buy ? lo + FIB_EXT * size : hi - FIB_EXT * size);
+    const minGap = 0.3 * p.risk;
+    const cands: { kind: string; level: number }[] = ctx.pools.filter((x) => x.high === buy).map((x) => ({ kind: x.kind, level: x.level }));
+    cands.push({ kind: buy ? "SWH" : "SWL", level: buy ? hi : lo });
+    const ahead = cands.filter((x) => (x.level - p.entry) * d >= minGap).sort((a, b) => (a.level - p.entry) * d - (b.level - p.entry) * d);
+    const liq = ahead.length ? alt(ahead[0].kind, ahead[0].level) : undefined;
+    return { depth, leg, ext, liq };
+  } catch (e) {
+    console.log("FIB info skipped:", scrub(e));
+    return undefined;
+  }
+}
+// When the real TP comes first and an alternative target lies further away, that target keeps being followed (same stop) until it is
+// hit, the stop is hit, or the usual timeout; the result goes to fib_log.csv (joined back by id in the scorecard).
+type FibFollow = { id: string; side: "BUY" | "SELL"; entry: number; sl: number; risk: number; n: number; last: number; ext?: AltT; liq?: AltT };
+const FIB_FILE = TRACK_FILE.replace(/\.csv$/i, "").replace(/alert_log$/, "fib_log") + (TRACK_FILE.includes("alert_log") ? ".csv" : "_fib.csv");
+const FIB_HEAD = "id,ext_res,ext_r,liq_res,liq_r,resolved_utc";
+function fibFollowAdd(d: Done) {
+  const f = d.a.fib;
+  if (!FIB_ON || !f || d.result !== "TP") return;
+  const pend = (t?: AltT) => (t && !t.res ? { ...t } : undefined);
+  const ext = pend(f.ext), liq = pend(f.liq);
+  if (!ext && !liq) return;
+  if (!trackState.fibFollow) trackState.fibFollow = [];
+  trackState.fibFollow.push({ id: d.a.id, side: d.a.side, entry: d.a.plan.entry, sl: d.a.plan.sl, risk: d.a.plan.risk, n: d.a.n, last: d.a.last, ext, liq });
+}
+function fibFollowStep(c: Candle) {
+  const xs = trackState.fibFollow ?? [];
+  if (!xs.length) return;
+  const keep: FibFollow[] = [];
+  for (const x of xs) {
+    try {
+      if (c.t <= x.last) { keep.push(x); continue; }
+      x.last = c.t;
+      x.n++;
+      const buy = x.side === "BUY";
+      const hitSl = buy ? c.l <= x.sl : c.h >= x.sl;
+      for (const t of [x.ext, x.liq]) {
+        if (!t || t.res) continue;
+        if (hitSl) { t.res = "SL"; t.r = -1; }
+        else if (buy ? c.h >= t.tp : c.l <= t.tp) { t.res = "TP"; t.r = t.rr; }
+        else if (x.n >= TRACK_MAX) { (t as any).res = "TIMEOUT"; t.r = ((buy ? c.c - x.entry : x.entry - c.c) / x.risk); }
+      }
+      if ((x.ext && !x.ext.res) || (x.liq && !x.liq.res)) { keep.push(x); continue; }
+      const cost = TRACK_COST / x.risk;
+      const col = (t?: AltT) => (t ? [t.res ?? "", (t.r! - cost).toFixed(2)] : ["", ""]);
+      const row = [x.id, ...col(x.ext), ...col(x.liq), new Date(c.t + CANDLE_MIN * 60_000).toISOString().slice(0, 16)].join(",");
+      console.log("FIB", row);
+      if (!existsSync(FIB_FILE)) writeFileSync(FIB_FILE, FIB_HEAD + "\n");
+      appendFileSync(FIB_FILE, row + "\n");
+    } catch (e) {
+      console.log("FIB follow skipped:", scrub(e));
+    }
+  }
+  trackState.fibFollow = keep;
+  if (!trackOpen.length) trackSave(); // otherwise trackResolve saves
+}
+function fibLogMap(): Map<string, string[]> {
+  const m = new Map<string, string[]>();
+  try {
+    if (existsSync(FIB_FILE)) for (const l of readFileSync(FIB_FILE, "utf8").split("\n").slice(1).filter(Boolean)) { const r = l.split(","); m.set(r[0], r); }
+  } catch {}
+  return m;
+}
+// Same conservative rule as the main tracker: a candle that touches both the stop and the target counts as the stop.
+function fibStep(a: Tracked, c: Candle, hitSl: boolean) {
+  const f = a.fib;
+  if (!f) return;
+  for (const t of [f.ext, f.liq]) {
+    if (!t || t.res) continue;
+    if (hitSl) { t.res = "SL"; t.r = -1; continue; }
+    if (a.side === "BUY" ? c.h >= t.tp : c.l <= t.tp) { t.res = "TP"; t.r = t.rr; }
+  }
+}
+function fibCols(d: Done): string[] {
+  const f = d.a.fib;
+  if (!f) return ["", "", "", "", "", "", "", "", ""];
+  const cost = TRACK_COST / d.a.plan.risk;
+  const out = (t?: AltT): [string, string, string] => {
+    if (!t) return ["", "", ""];
+    if (t.res) return [t.rr.toFixed(2), t.res, (t.r! - cost).toFixed(2)];
+    if (d.result === "SL" || d.result === "SL_both") return [t.rr.toFixed(2), "SL", (-1 - cost).toFixed(2)];
+    if (d.result === "TIMEOUT") return [t.rr.toFixed(2), "TIMEOUT", (d.gross - cost).toFixed(2)];
+    return [t.rr.toFixed(2), "OPEN", ""]; // the real TP came first and this target lies further away: not decided
+  };
+  const e = out(f.ext), l = out(f.liq);
+  return [f.depth.toFixed(2), f.leg, e[0], e[1], e[2], f.liq ? f.liq.kind : "", l[0], l[1], l[2]];
+}
+// Scorecard line: the alternative targets vs the real one, on the alerts where the alternative was decided
+function fibSummaryText(rows: string[][]): string {
+  if (!FIB_ON) return "";
+  const H = TRACK_HEAD.split(",");
+  const ix = (k: string) => H.indexOf(k);
+  const iD = ix("fib_depth"), iRN = ix("r_net");
+  const fl = fibLogMap();
+  rows = rows.map((x) => {
+    const f = fl.get(x[0]);
+    if (!f) return x;
+    const y = [...x];
+    if (y[ix("ext_res")] === "OPEN" && f[1]) { y[ix("ext_res")] = f[1]; y[ix("ext_r")] = f[2]; }
+    if (y[ix("liq_res")] === "OPEN" && f[3]) { y[ix("liq_res")] = f[3]; y[ix("liq_r")] = f[4]; }
+    return y;
+  });
+  const cmp = (res: string, r: string) => {
+    const xs = rows.filter((x) => ["TP", "SL", "TIMEOUT"].includes(x[ix(res)] ?? ""));
+    const open = rows.filter((x) => x[ix(res)] === "OPEN").length;
+    const alt = xs.reduce((s, x) => s + (Number(x[ix(r)]) || 0), 0), real = xs.reduce((s, x) => s + (Number(x[iRN]) || 0), 0);
+    return `${B(sg(alt) + "R")} vs real TP ${sg(real)}R (${xs.length} alerts${open ? `, ${open} still undecided` : ""})`;
+  };
+  const ote = rows.filter((x) => x[iD] !== "" && x[iD] !== undefined && Number(x[iD]) >= 0.618 && Number(x[iD]) <= 0.79);
+  const shallow = rows.filter((x) => x[iD] !== "" && x[iD] !== undefined && Number(x[iD]) < 0.382);
+  return [
+    "",
+    `📐 ${B("Fib / liquidity (watch only)")}`,
+    `Entry in OTE 62-79%: ${fmtStat(stat(ote))} | shallow <38%: ${fmtStat(stat(shallow))}`,
+    `Target at ${FIB_EXT} extension: ${cmp("ext_res", "ext_r")}`,
+    `Target at next liquidity pool: ${cmp("liq_res", "liq_r")}`,
+  ].join("\n");
+}
 
 // ---- v9.11 day bias (WATCH ONLY: shown on alerts, logged, scored; never blocks or changes a plan) ----
 type DayBias = { bias: "BUY" | "SELL" | "NEUTRAL" | "na"; open: number; dist: number; band: number };
@@ -1239,11 +1392,11 @@ function migrateCsv(file: string): "none" | "ok" | "migrated" | "unknown" {
     writeFileSync(file, TRACK_HEAD + "\n" + lines.slice(1).filter((l) => l.trim()).map((l) => padRow(l)).join("\n") + (lines.slice(1).some((l) => l.trim()) ? "\n" : ""));
     return "migrated";
   }
-  if (head !== OLD_HEAD && head !== OLD_HEAD21 && head !== V90_HEAD && head !== V93_HEAD) {
+  if (head !== OLD_HEAD && head !== OLD_HEAD21 && head !== V90_HEAD && head !== V93_HEAD && head !== V911_HEAD) {
     console.log("CSV header is not a known header, left untouched:", head.slice(0, 80));
     return "unknown";
   }
-  const bak = file + (head === V93_HEAD ? ".v910.bak" : head === V90_HEAD ? ".v92.bak" : ".v89.bak");
+  const bak = file + (head === V911_HEAD ? ".v911.bak" : head === V93_HEAD ? ".v910.bak" : head === V90_HEAD ? ".v92.bak" : ".v89.bak");
   if (!existsSync(bak)) writeFileSync(bak, readFileSync(file));
   const rows = lines.slice(1).filter((l) => l.trim()).map((l) => padRow(head === OLD_HEAD21 ? l + "," : l)); // 21-col rows get a blank score first
   const tmp = file + ".tmp";
@@ -1262,6 +1415,7 @@ function trackAdd(items: TrackItem[], from: number) {
   if (!TRACK_ON || !items.length) return;
   for (const it of items) {
     if (it.dbias === undefined) it.dbias = dayBiasAt(it.t, it.plan.entry); // v9.11 (watch only)
+    if (it.fib === undefined) it.fib = fibInfo(it); // v9.12 (watch only)
     if (it.flags === undefined) it.flags = smcFlagsForItem(it); // v8.3: flags on every alert (the 1m early alerts get them here)
     let chop = 0; // level breaks only: an opposite-direction break alert on the same level within the last 30 min
     if (it.type === "break5m" || it.type === "early1m") {
@@ -1299,6 +1453,7 @@ function stepAlert(a: Tracked, c: Candle): Done | null {
     a.beAt = c.t; // a candle that also hit the stop is not counted (conservative)
     if (!a.shadow && BE_ALERT && !hitTp) trackEvents.push({ kind: "reach", a });
   }
+  fibStep(a, c, hitSl); // v9.12 watch only: the alternative targets, same entry and stop
   const done = (result: Done["result"], exit: number, gross: number): Done => ({ a, result, exit, gross, net: gross - TRACK_COST / p.risk, t: c.t + CANDLE_MIN * 60_000 });
   if (hitSl && hitTp) return done("SL_both", p.sl, -1);
   if (hitSl) return done("SL", p.sl, -1);
@@ -1321,6 +1476,7 @@ function csvRow(d: Done): string {
     ...FLAG_COLS.map((k) => (a.flags ? (a.flags as any)[k] ?? "" : "")),
     f(be.r), be.state,
     ...biasCols(a),
+    ...fibCols(d),
   ].join(",");
 }
 
@@ -1348,7 +1504,9 @@ function pendStep(a: Tracked, c: Candle): Done | "wait" | "cancel" | null {
 
 // Feed one new closed candle to every open alert; finished ones are written to the CSV and the log
 function trackResolve(c: Candle): Done[] {
-  if (!TRACK_ON || !trackOpen.length) return [];
+  if (!TRACK_ON) return [];
+  fibFollowStep(c); // v9.12 watch only
+  if (!trackOpen.length) return [];
   const done: Done[] = [];
   const still: Tracked[] = [];
   for (const a of trackOpen) {
@@ -1368,6 +1526,7 @@ function trackResolve(c: Candle): Done[] {
   trackOpen.length = 0;
   trackOpen.push(...still);
   for (const d of done) {
+    fibFollowAdd(d); // v9.12: keep following a further alternative target (after this candle)
     const row = csvRow(d);
     if (d.a.shadow) {
       console.log("TRACK_BLOCKED", row);
@@ -1556,7 +1715,7 @@ function summaryText(sinceMs: number): string | null {
     `All time (since ${dubai(trackState.since)}): ${tot.n} alerts, win ${tot.n ? Math.round((100 * tot.w) / tot.n) : 0}%, avg ${sg(tot.n ? tot.r / tot.n : 0)}R, total ${sg(tot.r)}R`,
     `Still open: ${realOpen().length}`,
     `R = planned stop distance, net of ${TRACK_COST} pts cost. Idealised fills, not real trades.`,
-  ].join("\n") + gateSummaryText(sinceMs) + bePlanText(all, rows) + smcSummaryText(all, rows);
+  ].join("\n") + gateSummaryText(sinceMs) + fibSummaryText(rows) + bePlanText(all, rows) + smcSummaryText(all, rows);
 }
 
 async function sendFile(chat: string, name: string, body: string) {
@@ -2547,10 +2706,10 @@ async function main() {
   takeTrackEvents(); // v9.3: what happened while the bot was down is logged, not announced
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
   await newsRefresh();
-  await notify(`Bot v9.11 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. Day bias: ${DAY_BIAS_ON ? `watch only (band max(${DAY_BIAS_MIN} pts, ${DAY_BIAS_K}x 1h ATR))` : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.12 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. Fib/liquidity targets: ${FIB_ON ? "watch only" : "off"}. Day bias: ${DAY_BIAS_ON ? `watch only (band max(${DAY_BIAS_MIN} pts, ${DAY_BIAS_K}x 1h ATR))` : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   void tradeInit().catch((e) => console.log("tradeInit:", scrub(e)));
   // v9.8.1: copy the CSV logs and the demo account's broker deals into the Neon archive (off unless ARCHIVE_DB_URL is set)
-  archiveStart([{ kind: "gold_alert", path: TRACK_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_alert_blocked", path: TRACK_BLOCKED_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_button", path: (existsSync("/data") ? "/data/" : "") + "trade_log.csv", idCols: [0, 1], tsCol: 0 }]);
+  archiveStart([{ kind: "gold_alert", path: TRACK_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_alert_blocked", path: TRACK_BLOCKED_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_fib", path: FIB_FILE, idCols: [0], tsCol: 5 }, { kind: "gold_button", path: (existsSync("/data") ? "/data/" : "") + "trade_log.csv", idCols: [0, 1], tsCol: 0 }]);
   void earlyLoop();
   let fails = 0;
   let quiet = 0;
@@ -2611,7 +2770,7 @@ async function main() {
   }
 }
 
-export { notify, sendTo, activeManual, dynLevels, shadowTags, cbActive, loadLevels, newsEvents, newsOnCandle, newsGate, newsState, planScore, sideHead, sideBig, smcMsgSide, setupText, smcText, levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, V93_HEAD, dayBiasAt, dayBiasLine, dayStartOf, biasFeed, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+export { notify, sendTo, activeManual, dynLevels, shadowTags, cbActive, loadLevels, newsEvents, newsOnCandle, newsGate, newsState, planScore, sideHead, sideBig, smcMsgSide, setupText, smcText, levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, V93_HEAD, V911_HEAD, fibInfo, fibStep, fibCols, fibFollowStep, FIB_FILE, fibSummaryText, dayBiasAt, dayBiasLine, dayStartOf, biasFeed, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
 
 if (import.meta.main) {
   for (;;) {
