@@ -19,6 +19,9 @@
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
 // v9.8: private "Place trade" button (trade.ts): every accepted alert is also offered in a separate Telegram bot with one tap to send the order, with stop and target, to a MetaApi DEMO account (0.5% risk). Off until TRADE_* variables are set; refuses non-demo accounts.
 // v9.9: profit protection for button trades (trade.ts): at +1R close 50% and move SL to breakeven, then trail SL behind each new 5-minute swing. Telegram note on every move. TRAIL_ON=0 turns it off.
+// v9.11: DAY BIAS, watch only (nothing is blocked). Bias = price vs today's 02:00 Dubai open (22:00 UTC): BUY above open + band, SELL below open - band, else NEUTRAL;
+//        band = max(DAY_BIAS_MIN_PTS 5, DAY_BIAS_ATR_K 0.5 x 1h ATR). Every sent alert gets a "🧭 Day bias" line (with / against / neutral); CSV gets 3 new END columns
+//        day_bias, bias_rel, day_dist; the daily scorecard shows results with / against / neutral. DAY_BIAS=0 turns it off. (11-17 Dec: against-open alerts -14.5R, with +9.0R)
 // v9.10: MetaApi guard (maguard.ts): after a 429 rate-limit block, trade calls pause 10 min (one Telegram note) instead of retrying into it; 404s logged with account/region/path; demo gold symbol cached on /data.
 // v9.7.1: Telegram sends are retried twice after a dropped connection (alerts were being lost on ECONNRESET).
 // v9.7 (from the 8-11 Dec logs): LIVE = setup stop never tighter than STOP_FLOOR_K x ATR (default 0.6; tighter stops won 31%). OPT-IN (default OFF): take profit capped at
@@ -774,7 +777,7 @@ function evaluate(candles: Candle[], levels: number[], manual: number[] = levels
         out.push(`${nv}\n\n${s.text}`);
         continue;
       }
-      out.push(withNote(s.text, g));
+      out.push(withNote(s.text, g, it));
       track.push(it);
     }
     for (const b of raw.breakPairs) {
@@ -806,7 +809,7 @@ function evaluate(candles: Candle[], levels: number[], manual: number[] = levels
         out.push(`${nb}\n\n${b.text}`);
         continue;
       }
-      out.push(withNote(b.text, g));
+      out.push(withNote(b.text, g, b.item));
       track.push(b.item);
     }
     return out;
@@ -1023,7 +1026,7 @@ type SmcFlags = { in_killzone: string; swept_liq: string; at_ob: string; in_fvg:
 type SmcSent = { type: string; dir: number; t: number; key: string };
 // limit = the plan's entry is a resting limit order: the tracker waits for a fill (SMC_FILL_CANDLES) before following SL/TP (v9.0, silver bullet only)
 // shadow = blocked by the v9.2 trade gate: not sent, followed only for alert_log_blocked.csv
-type TrackItem = { type: "setup" | "break5m" | "early1m" | "sweep_choch" | "qml_retest" | "silver_bullet"; side: "BUY" | "SELL"; desc: string; level: number; plan: Plan; t: number; flags?: SmcFlags; limit?: boolean; shadow?: boolean; tags?: string };
+type TrackItem = { type: "setup" | "break5m" | "early1m" | "sweep_choch" | "qml_retest" | "silver_bullet"; side: "BUY" | "SELL"; desc: string; level: number; plan: Plan; t: number; flags?: SmcFlags; limit?: boolean; shadow?: boolean; tags?: string; dbias?: DayBias };
 type Tracked = TrackItem & { id: string; from: number; chop: number; last: number; n: number; mfe: number; mae: number; filled?: boolean; pend?: number; pendLast?: number; beAt?: number; beStop?: number };
 type Done = { a: Tracked; result: "TP" | "SL" | "SL_both" | "TIMEOUT"; exit: number; gross: number; net: number; t: number };
 
@@ -1032,7 +1035,9 @@ const OLD_HEAD21 = OLD_HEAD.replace(",score", ""); // v8.2-v8.4 header (21 colum
 const FLAG_COLS = ["in_killzone", "swept_liq", "at_ob", "in_fvg", "zone", "choch_recent", "qml"]; // v9.0: appended at the END
 const V90_HEAD = OLD_HEAD + "," + FLAG_COLS.join(","); // v9.0-v9.2 header (29 columns)
 const BE_COLS = ["r_be", "be_state"]; // v9.3: appended at the END
-const TRACK_HEAD = V90_HEAD + "," + BE_COLS.join(",");
+const V93_HEAD = V90_HEAD + "," + BE_COLS.join(","); // v9.3-v9.10 header (31 columns)
+const BIAS_COLS = ["day_bias", "bias_rel", "day_dist"]; // v9.11: appended at the END
+const TRACK_HEAD = V93_HEAD + "," + BIAS_COLS.join(",");
 const trackOpen: Tracked[] = [];
 // ---- v9.3 result alerts + partial-booking test ----
 const RESULT_ALERTS = (Bun.env.RESULT_ALERTS ?? "1") !== "0";
@@ -1100,7 +1105,76 @@ function gateCheck(it: TrackItem, accepted: TrackItem[] = []): Gate {
   if (same) return { verdict: "pass", note: `ℹ You already have a ${it.side} open (${gateName(same)}). This one is an add-on: skip it if you don't want more risk.` };
   return { verdict: "pass" };
 }
-const withNote = (text: string, g: Gate) => (g.verdict === "pass" && g.note ? `${text}\n\n${g.note}` : text);
+const withNote = (text: string, g: Gate, it?: TrackItem) => {
+  const out = g.verdict === "pass" && g.note ? `${text}\n\n${g.note}` : text;
+  const line = it ? dayBiasLine(it) : ""; // v9.11: watch only, never blocks
+  return line ? `${out}\n\n${line}` : out;
+};
+
+// ---- v9.11 day bias (WATCH ONLY: shown on alerts, logged, scored; never blocks or changes a plan) ----
+type DayBias = { bias: "BUY" | "SELL" | "NEUTRAL" | "na"; open: number; dist: number; band: number };
+const DAY_BIAS_ON = (Bun.env.DAY_BIAS ?? "1") !== "0";
+const DAY_BIAS_MIN = Math.max(0, Number(Bun.env.DAY_BIAS_MIN_PTS ?? "5") || 0);
+const DAY_BIAS_K = Math.max(0, Number(Bun.env.DAY_BIAS_ATR_K ?? "0.5") || 0);
+let biasSrc: Candle[] = []; // closed 5m candles, set every candle in handleCandle (the SMC store when it has more history)
+function biasFeed(cs: Candle[]) {
+  const m = new Map<number, Candle>(smcStore.map((x) => [x.t, x]));
+  for (const x of cs) m.set(x.t, x);
+  biasSrc = [...m.values()].sort((a, b) => a.t - b.t).slice(-1500);
+}
+// The trading day opens at 22:00 UTC (02:00 Dubai, after the daily break)
+function dayStartOf(t: number): number {
+  const D = 86_400_000, H = 3_600_000;
+  return Math.floor((t + 2 * H) / D) * D - 2 * H;
+}
+function hourAtr(t: number, n = 14): number {
+  const H = 3_600_000;
+  const cur = Math.floor(t / H);
+  const hrs = new Map<number, { h: number; l: number; c: number }>();
+  for (const x of biasSrc) {
+    const k = Math.floor(x.t / H);
+    if (x.t > t || k >= cur || k < cur - 30) continue; // complete hours only, last 30 h
+    const b = hrs.get(k);
+    if (!b) hrs.set(k, { h: x.h, l: x.l, c: x.c });
+    else { b.h = Math.max(b.h, x.h); b.l = Math.min(b.l, x.l); b.c = x.c; }
+  }
+  const ks = [...hrs.keys()].sort((a, b) => a - b);
+  const tr: number[] = [];
+  for (let i = 1; i < ks.length; i++) {
+    const b = hrs.get(ks[i])!, pc = hrs.get(ks[i - 1])!.c;
+    tr.push(Math.max(b.h - b.l, Math.abs(b.h - pc), Math.abs(b.l - pc)));
+  }
+  const last = tr.slice(-n);
+  return last.length >= 4 ? last.reduce((a, b) => a + b, 0) / last.length : NaN;
+}
+function dayBiasAt(t: number, price: number): DayBias {
+  const na: DayBias = { bias: "na", open: NaN, dist: NaN, band: NaN };
+  if (!DAY_BIAS_ON || !Number.isFinite(price)) return na;
+  try {
+    const start = dayStartOf(t);
+    const first = biasSrc.find((x) => x.t >= start && x.t <= t);
+    if (!first) return na;
+    const atr = hourAtr(t);
+    const band = Math.max(DAY_BIAS_MIN, Number.isFinite(atr) ? DAY_BIAS_K * atr : 0);
+    const dist = price - first.o;
+    return { bias: dist > band ? "BUY" : dist < -band ? "SELL" : "NEUTRAL", open: first.o, dist, band };
+  } catch {
+    return na;
+  }
+}
+const biasRel = (side: string, b?: DayBias) => (!b || b.bias === "na" ? "" : b.bias === "NEUTRAL" ? "neutral" : b.bias === side ? "with" : "against");
+const biasCols = (a: TrackItem) => (a.dbias && a.dbias.bias !== "na" ? [a.dbias.bias, biasRel(a.side, a.dbias), a.dbias.dist.toFixed(2)] : ["", "", ""]);
+function dayBiasLine(it: TrackItem): string {
+  if (it.dbias === undefined) it.dbias = dayBiasAt(it.t, it.plan.entry);
+  const b = it.dbias;
+  if (b.bias === "na") return "";
+  const d = (b.dist >= 0 ? "+" : "") + b.dist.toFixed(1);
+  const head = `🧭 Day bias: ${B(b.bias === "BUY" ? "BUY ▲" : b.bias === "SELL" ? "SELL ▼" : "NEUTRAL")} (price ${B(d)} pts vs today's 02:00 open ${f1(b.open)})`;
+  const rel = biasRel(it.side, b);
+  if (rel === "with") return `${head}\n✅ This ${it.side} is ${B("WITH")} the day bias.`;
+  if (rel === "against") return `${head}\n⚠ This ${it.side} is ${B("AGAINST")} the day bias. Take extra care (watch only, not blocked).`;
+  return `${head}\n➖ Price is near the open (within ±${b.band.toFixed(1)}), no clear day side yet.`;
+}
 
 function gateBlock(it: TrackItem, g: Extract<Gate, { verdict: "block" }>, blocked: TrackItem[]) {
   console.log(`GATE BLOCK ${it.type} ${it.side} ${f1(it.level)} entry ${f1(it.plan.entry)}: ${g.reason}`);
@@ -1165,11 +1239,11 @@ function migrateCsv(file: string): "none" | "ok" | "migrated" | "unknown" {
     writeFileSync(file, TRACK_HEAD + "\n" + lines.slice(1).filter((l) => l.trim()).map((l) => padRow(l)).join("\n") + (lines.slice(1).some((l) => l.trim()) ? "\n" : ""));
     return "migrated";
   }
-  if (head !== OLD_HEAD && head !== OLD_HEAD21 && head !== V90_HEAD) {
+  if (head !== OLD_HEAD && head !== OLD_HEAD21 && head !== V90_HEAD && head !== V93_HEAD) {
     console.log("CSV header is not a known header, left untouched:", head.slice(0, 80));
     return "unknown";
   }
-  const bak = file + (head === V90_HEAD ? ".v92.bak" : ".v89.bak");
+  const bak = file + (head === V93_HEAD ? ".v910.bak" : head === V90_HEAD ? ".v92.bak" : ".v89.bak");
   if (!existsSync(bak)) writeFileSync(bak, readFileSync(file));
   const rows = lines.slice(1).filter((l) => l.trim()).map((l) => padRow(head === OLD_HEAD21 ? l + "," : l)); // 21-col rows get a blank score first
   const tmp = file + ".tmp";
@@ -1187,6 +1261,7 @@ function padRow(l: string): string {
 function trackAdd(items: TrackItem[], from: number) {
   if (!TRACK_ON || !items.length) return;
   for (const it of items) {
+    if (it.dbias === undefined) it.dbias = dayBiasAt(it.t, it.plan.entry); // v9.11 (watch only)
     if (it.flags === undefined) it.flags = smcFlagsForItem(it); // v8.3: flags on every alert (the 1m early alerts get them here)
     let chop = 0; // level breaks only: an opposite-direction break alert on the same level within the last 30 min
     if (it.type === "break5m" || it.type === "early1m") {
@@ -1245,6 +1320,7 @@ function csvRow(d: Done): string {
     p.trend, a.chop, d.result, f(d.exit), a.n, f(a.mfe), f(a.mae), f(d.gross), f(d.net), new Date(d.t).toISOString().slice(0, 16), p.score ?? "",
     ...FLAG_COLS.map((k) => (a.flags ? (a.flags as any)[k] ?? "" : "")),
     f(be.r), be.state,
+    ...biasCols(a),
   ].join(",");
 }
 
@@ -1474,6 +1550,7 @@ function summaryText(sinceMs: number): string | null {
     `Resolved: ${fmtStat(stat(rows))}`,
     `By type: setup ${by((r) => r[2] === "setup")} | 5m break ${by((r) => r[2] === "break5m")} | early 1m ${by((r) => r[2] === "early1m")}`,
     `Trend: with ${by((r) => r[11] === "with")} | against ${by((r) => r[11] === "against")}`,
+    ...(DAY_BIAS_ON ? [`🧭 Day bias (watch only): with ${by((r) => r[32] === "with")} | against ${by((r) => r[32] === "against")} | neutral ${by((r) => r[32] === "neutral")}`] : []),
     `Score: 8-10 ${by((r) => Number(r[21]) >= 8)} | 6-7 ${by((r) => Number(r[21]) >= 6 && Number(r[21]) < 8)} | 1-5 ${by((r) => r[21] !== "" && r[21] !== undefined && Number(r[21]) < 6)}`,
     `Break alerts right after a flip on the same level (chop): ${by((r) => (r[2] === "break5m" || r[2] === "early1m") && r[12] !== "0")}`,
     `All time (since ${dubai(trackState.since)}): ${tot.n} alerts, win ${tot.n ? Math.round((100 * tot.w) / tot.n) : 0}%, avg ${sg(tot.n ? tot.r / tot.n : 0)}R, total ${sg(tot.r)}R`,
@@ -2137,7 +2214,7 @@ function smcOnCandle(candles: Candle[], i: number, msgs: string[], track: TrackI
           gateBlock(x.item, g, blocked);
           continue;
         }
-        text = withNote(text, g);
+        text = withNote(text, g, x.item);
         const nv = newsGate(x.item);
         if (nv) {
           newsShadow(x.item, blocked);
@@ -2356,6 +2433,7 @@ async function handleCandle(candles: Candle[], i: number, levels: number[], manu
   await newsRefresh(); // v9.6 (hourly, never throws)
   for (const m of newsOnCandle(candles, i)) await notify(m);
   const done = trackResolve(c);
+  biasFeed(candles.slice(0, i + 1)); // v9.11 day bias source
   const track: TrackItem[] = [];
   const blocked: TrackItem[] = []; // v9.2: alerts the trade gate stopped (followed silently for alert_log_blocked.csv)
   const gate = GATE_ON ? blocked : undefined;
@@ -2427,7 +2505,7 @@ async function earlyLoop() {
             continue;
           }
           trackAdd([it], from);
-          text = withNote(text, g);
+          text = withNote(text, g, it);
         }
         await notify(text);
       }
@@ -2464,11 +2542,12 @@ async function main() {
   sentState.push(...replaySent(candles, [...manual0, ...autoLevels(candles, manual0)].sort((a, b) => a - b), manual0)); // seed the cooldown memory
   trackLoad();
   await smcInit(); // v8.3: one larger history fetch for the SMC store (previous-day / Asia levels need > 1 day)
+  biasFeed(candles); // v9.11 day bias source (SMC history + the fetched candles)
   for (const c of candles) trackResolve(c); // alerts left open by a restart are followed with the candles fetched now
   takeTrackEvents(); // v9.3: what happened while the bot was down is logged, not announced
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
   await newsRefresh();
-  await notify(`Bot v9.8 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.11 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. Day bias: ${DAY_BIAS_ON ? `watch only (band max(${DAY_BIAS_MIN} pts, ${DAY_BIAS_K}x 1h ATR))` : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   void tradeInit().catch((e) => console.log("tradeInit:", scrub(e)));
   // v9.8.1: copy the CSV logs and the demo account's broker deals into the Neon archive (off unless ARCHIVE_DB_URL is set)
   archiveStart([{ kind: "gold_alert", path: TRACK_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_alert_blocked", path: TRACK_BLOCKED_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_button", path: (existsSync("/data") ? "/data/" : "") + "trade_log.csv", idCols: [0, 1], tsCol: 0 }]);
@@ -2532,7 +2611,7 @@ async function main() {
   }
 }
 
-export { notify, sendTo, activeManual, dynLevels, shadowTags, cbActive, loadLevels, newsEvents, newsOnCandle, newsGate, newsState, planScore, sideHead, sideBig, smcMsgSide, setupText, smcText, levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+export { notify, sendTo, activeManual, dynLevels, shadowTags, cbActive, loadLevels, newsEvents, newsOnCandle, newsGate, newsState, planScore, sideHead, sideBig, smcMsgSide, setupText, smcText, levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, V93_HEAD, dayBiasAt, dayBiasLine, dayStartOf, biasFeed, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
 
 if (import.meta.main) {
   for (;;) {
