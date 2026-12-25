@@ -19,6 +19,8 @@
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
 // v9.8: private "Place trade" button (trade.ts): every accepted alert is also offered in a separate Telegram bot with one tap to send the order, with stop and target, to a MetaApi DEMO account (0.5% risk). Off until TRADE_* variables are set; refuses non-demo accounts.
 // v9.9: profit protection for button trades (trade.ts): at +1R close 50% and move SL to breakeven, then trail SL behind each new 5-minute swing. Telegram note on every move. TRAIL_ON=0 turns it off.
+// v9.12.1: HOLIDAY CALENDAR in the market-hours guard: no candles, status or alerts while gold is shut for a holiday (Christmas, New Year, Good Friday, US early closes).
+//        Add or correct a closure without code: MARKET_HOLIDAYS="2027-03-25T21:00Z/2027-03-28T22:05Z=Good Friday, ..." (UTC). MARKET_HOLIDAYS_BUILTIN=0 ignores the built-in list.
 // v9.12: FIB + LIQUIDITY TARGETS, watch only (nothing sent or traded differently). For every alert, from the last swing the SMC layer already finds:
 //        fib_depth = how deep the entry sits in that swing (0 = at the extreme in the trade's favour, 0.62-0.79 = "OTE" zone), fib_leg = swing with/against the side;
 //        two alternative take-profits are followed with the SAME entry and stop: ext = 1.272 Fibonacci extension, liq = nearest liquidity pool beyond entry
@@ -226,8 +228,38 @@ const MKT_GUARD = (Bun.env.MARKET_HOURS_GUARD ?? "1") !== "0";
 const MKT_CLOSE_H = Number(Bun.env.MARKET_CLOSE_NY_HOUR ?? "17");
 const MKT_OPEN_H = Number(Bun.env.MARKET_OPEN_NY_HOUR ?? "17");
 const nyFmt = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", weekday: "short", hour: "numeric", hourCycle: "h23" });
+// v9.12.1 holiday closures, UTC, [close, reopen). Christmas 2026 and New Year 2027 are Exness's published XAU hours; the rest of 2027 follows the
+// CME gold calendar, so check Exness's "Holiday trading hours" page nearer the date. Extend this list each December.
+type Closure = { from: number; to: number; name: string };
+const HOLIDAYS_BUILTIN = [
+  "2026-12-24T18:45Z/2026-12-27T23:05Z=Christmas",
+  "2026-12-31T22:00Z/2027-01-03T23:05Z=New Year",
+  "2027-01-18T19:30Z/2027-01-18T23:00Z=Martin Luther King Day",
+  "2027-02-15T19:30Z/2027-02-15T23:00Z=Presidents Day",
+  "2027-03-25T21:00Z/2027-03-28T22:05Z=Good Friday",
+  "2027-05-31T18:30Z/2027-05-31T22:00Z=Memorial Day",
+  "2027-06-18T17:00Z/2027-06-20T22:05Z=Juneteenth",
+  "2027-07-05T18:30Z/2027-07-05T22:00Z=Independence Day",
+  "2027-09-06T18:30Z/2027-09-06T22:00Z=Labor Day",
+  "2027-11-25T19:30Z/2027-11-25T23:00Z=Thanksgiving",
+  "2027-11-26T19:45Z/2027-11-28T23:05Z=Thanksgiving Friday",
+  "2027-12-23T22:00Z/2027-12-26T23:05Z=Christmas",
+].join(",");
+function parseClosures(raw: string): Closure[] {
+  const out: Closure[] = [];
+  for (const part of raw.split(",").map((x) => x.trim()).filter(Boolean)) {
+    const [span, name = "holiday"] = part.split("=");
+    const [a, b] = span.split("/").map((x) => (/Z$/.test(x.trim()) ? Date.parse(x.trim()) : NaN)); // UTC only: a time without Z is rejected
+    if (a < b) out.push({ from: a, to: b, name: name.trim() });
+    else console.log(`MARKET_HOLIDAYS: ignored bad entry "${part}"`);
+  }
+  return out;
+}
+const CLOSURES = parseClosures([Bun.env.MARKET_HOLIDAYS_BUILTIN === "0" ? "" : HOLIDAYS_BUILTIN, Bun.env.MARKET_HOLIDAYS ?? ""].join(","));
+const holidayAt = (t: number): Closure | undefined => CLOSURES.find((h) => t >= h.from && t < h.to);
 function marketClosedAt(t: number): boolean {
   if (!MKT_GUARD) return false;
+  if (holidayAt(t)) return true;
   const p = nyFmt.formatToParts(new Date(t));
   const wd = p.find((x) => x.type === "weekday")?.value;
   const h = Number(p.find((x) => x.type === "hour")?.value);
@@ -2706,7 +2738,9 @@ async function main() {
   takeTrackEvents(); // v9.3: what happened while the bot was down is logged, not announced
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
   await newsRefresh();
-  await notify(`Bot v9.12 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. Fib/liquidity targets: ${FIB_ON ? "watch only" : "off"}. Day bias: ${DAY_BIAS_ON ? `watch only (band max(${DAY_BIAS_MIN} pts, ${DAY_BIAS_K}x 1h ATR))` : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.12.1 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}${MKT_GUARD && holidayAt(Date.now()) ? ` (market closed: ${holidayAt(Date.now())!.name}; alerts resume ${dubai(holidayAt(Date.now())!.to)} Dubai)` : ""}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. Fib/liquidity targets: ${FIB_ON ? "watch only" : "off"}. Day bias: ${DAY_BIAS_ON ? `watch only (band max(${DAY_BIAS_MIN} pts, ${DAY_BIAS_K}x 1h ATR))` : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  const hol = MKT_GUARD ? holidayAt(Date.now()) : undefined;
+  if (hol) console.log(`HOLIDAY ${hol.name}: gold is shut, alerts resume ${dubai(hol.to)} Dubai`);
   void tradeInit().catch((e) => console.log("tradeInit:", scrub(e)));
   // v9.8.1: copy the CSV logs and the demo account's broker deals into the Neon archive (off unless ARCHIVE_DB_URL is set)
   archiveStart([{ kind: "gold_alert", path: TRACK_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_alert_blocked", path: TRACK_BLOCKED_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_fib", path: FIB_FILE, idCols: [0], tsCol: 5 }, { kind: "gold_button", path: (existsSync("/data") ? "/data/" : "") + "trade_log.csv", idCols: [0, 1], tsCol: 0 }]);
@@ -2770,7 +2804,7 @@ async function main() {
   }
 }
 
-export { notify, sendTo, activeManual, dynLevels, shadowTags, cbActive, loadLevels, newsEvents, newsOnCandle, newsGate, newsState, planScore, sideHead, sideBig, smcMsgSide, setupText, smcText, levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, V93_HEAD, V911_HEAD, fibInfo, fibStep, fibCols, fibFollowStep, FIB_FILE, fibSummaryText, dayBiasAt, dayBiasLine, dayStartOf, biasFeed, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
+export { notify, sendTo, activeManual, dynLevels, shadowTags, cbActive, loadLevels, newsEvents, newsOnCandle, newsGate, newsState, planScore, sideHead, sideBig, smcMsgSide, setupText, smcText, levelLines, takeTrackEvents, eventText, resultText, beResult, bePlanText, V90_HEAD, V93_HEAD, V911_HEAD, fibInfo, fibStep, fibCols, fibFollowStep, FIB_FILE, fibSummaryText, dayBiasAt, dayBiasLine, dayStartOf, biasFeed, gateCheck, gateBlock, confirmText, isReversal, realOpen, gateSummaryText, TRACK_BLOCKED_FILE, marketClosedAt, holidayAt, parseClosures, slotsFor, openOnly, htfAlert, htfText, toHtml, stripTags, handleCandle, trackAdd, trackResolve, trackLoad, trackSave, trackSummary, stepAlert, csvRow, summaryText, trackOpen, trackState, TRACK_FILE, breakPlanData, replaySent, onCooldown, findDouble, breakCard, evaluate, patterns, statusText, findRetest, findFvg, ema, fetchClosed, breakAt, earlyBreaks, autoLevels, smcAtrSeries, smcSwings, smcStructure, smcFvgs, smcObs, smcPoolsAsOf, smcSweeps, smcRange, smcZone, smcQml, smcBias, smcBuild, smcFlagsOf, smcTag, smcOnCandle, smcNewAlerts, smcSummaryText, smcMerge, smcStatusText, kzOf, inWin, parseWins, migrateCsv, pendStep, TRACK_HEAD, OLD_HEAD, OLD_HEAD21, smcLast, smcDetectA, smcDetectB, smcDetectC, smcPlan, smcAllowed, smcRemember };
 
 if (import.meta.main) {
   for (;;) {
