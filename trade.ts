@@ -317,3 +317,14 @@ export function trailStart() {
     }
   })();
 }
+
+// v9.14: plain message to the private Place-trade chat (used by swing.ts). Null when the chat is not set or is a group / channel (negative id).
+export const privateSend: ((html: string) => Promise<boolean>) | null = TOKEN && /^\d+$/.test(CHAT)
+  ? async (html) => {
+      try {
+        const r = await tg("sendMessage", { chat_id: CHAT, text: html, parse_mode: "HTML" });
+        if (!r.ok) console.log("Private message rejected:", scrub(JSON.stringify(r).slice(0, 200)));
+        return !!r.ok;
+      } catch (e) { console.log("Private message failed:", scrub(e)); return false; }
+    }
+  : null;

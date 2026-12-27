@@ -19,6 +19,7 @@
 // v8.9: daily scorecard now opens with total BUY / SELL trades (results, open, avg score, net R) and a by-confidence-score breakdown; sent to TELEGRAM_SUMMARY_CHAT_ID (private chat) when set, else TELEGRAM_CHAT_ID.
 // v9.8: private "Place trade" button (trade.ts): every accepted alert is also offered in a separate Telegram bot with one tap to send the order, with stop and target, to a MetaApi DEMO account (0.5% risk). Off until TRADE_* variables are set; refuses non-demo accounts.
 // v9.9: profit protection for button trades (trade.ts): at +1R close 50% and move SL to breakeven, then trail SL behind each new 5-minute swing. Telegram note on every move. TRAIL_ON=0 turns it off.
+// v9.14: SWING PLANS (swing.ts): four long-hold plans A-D watched on the 5m candles, messages only to the private Place-trade chat. SWING_PLANS=0 turns it off.
 // v9.13: LIVE GOLD PRICE (live.ts): one pinned message in the alerts chat, edited every 30 s with the Exness price. LIVE_PRICE=0 turns it off.
 // v9.12.1: HOLIDAY CALENDAR in the market-hours guard: no candles, status or alerts while gold is shut for a holiday (Christmas, New Year, Good Friday, US early closes).
 //        Add or correct a closure without code: MARKET_HOLIDAYS="2027-03-25T21:00Z/2027-03-28T22:05Z=Good Friday, ..." (UTC). MARKET_HOLIDAYS_BUILTIN=0 ignores the built-in list.
@@ -74,7 +75,8 @@
 // Optional: LEVELS="3647,3654.5,3660.3,3670,3676,3684,3704.5"  STATUS_EVERY=1 (0 = alerts only, 12 = hourly)
 
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { tradeInit, tradeOffer } from "./trade";
+import { privateSend, tradeInit, tradeOffer } from "./trade";
+import { swingFeed } from "./swing";
 import { archiveStart } from "./archive";
 import { liveStart } from "./live";
 
@@ -2740,7 +2742,7 @@ async function main() {
   takeTrackEvents(); // v9.3: what happened while the bot was down is logged, not announced
   for (const c of candles.slice(-36)) console.log(`CANDLE ${local(c.t)} o=${c.o} h=${c.h} l=${c.l} c=${c.c}`);
   await newsRefresh();
-  await notify(`Bot v9.13 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}${MKT_GUARD && holidayAt(Date.now()) ? ` (market closed: ${holidayAt(Date.now())!.name}; alerts resume ${dubai(holidayAt(Date.now())!.to)} Dubai)` : ""}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. Fib/liquidity targets: ${FIB_ON ? "watch only" : "off"}. Day bias: ${DAY_BIAS_ON ? `watch only (band max(${DAY_BIAS_MIN} pts, ${DAY_BIAS_K}x 1h ATR))` : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
+  await notify(`Bot v9.14 started on Railway: ${SYMBOL} ${INTERVAL}. Data: ${source}. Market-hours guard: ${MKT_GUARD ? "on" : "off"}${MKT_GUARD && holidayAt(Date.now()) ? ` (market closed: ${holidayAt(Date.now())!.name}; alerts resume ${dubai(holidayAt(Date.now())!.to)} Dubai)` : ""}. Trade gate: ${GATE_ON ? `on (5m confirms merged, no opposite side while a trade is open, level lock ${GATE_LOCK_N} candles, same side ${GATE_SAME_SIDE ? "blocked" : "add-on note"})` : "off"}. Your levels ${activeManual().join(", ")} (${DYN_LEVELS ? "incl. daily high/low" : "daily levels off"}) + auto levels. Early 1m alerts: ${EARLY_ON ? "on" : "off"}. Alert tracker: ${TRACK_ON ? "on" : "off"}. Result alerts: ${RESULT_ALERTS ? "on" : "off"}. +${BE_R}R breakeven alert: ${BE_ALERT ? "on" : "off"}. ${smcStatusText()}. Candle-close alerts: ${HTF_ON ? HTF_USE.map((f) => f.tf).join("/") : "off"}. 5m breaks: ${BREAK_TRADES ? "trades" : "notes only"}. Setup stop: ATR x${ATR_SL_K}, floor ${STOP_FLOOR_K}xATR; target cap ${TP_CAP_R ? TP_CAP_R + "R" : "off"}. Fib/liquidity targets: ${FIB_ON ? "watch only" : "off"}. Day bias: ${DAY_BIAS_ON ? `watch only (band max(${DAY_BIAS_MIN} pts, ${DAY_BIAS_K}x 1h ATR))` : "off"}. News bias: ${NEWS_ON ? `on (${newsEvents.size} high-impact USD slots this week)` : "off"}. Last close ${f1(candles[candles.length - 1].c)}`);
   const hol = MKT_GUARD ? holidayAt(Date.now()) : undefined;
   if (hol) console.log(`HOLIDAY ${hol.name}: gold is shut, alerts resume ${dubai(hol.to)} Dubai`);
   void tradeInit().catch((e) => console.log("tradeInit:", scrub(e)));
@@ -2748,6 +2750,7 @@ async function main() {
   archiveStart([{ kind: "gold_alert", path: TRACK_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_alert_blocked", path: TRACK_BLOCKED_FILE, idCols: [0], tsCol: 1 }, { kind: "gold_fib", path: FIB_FILE, idCols: [0], tsCol: 5 }, { kind: "gold_button", path: (existsSync("/data") ? "/data/" : "") + "trade_log.csv", idCols: [0, 1], tsCol: 0 }]);
   void earlyLoop();
   liveStart({ tgToken: TG_TOKEN, chat: Bun.env.LIVE_CHAT_ID || TG_GROUP || TG_CHAT, maToken: MA_TOKEN, account: MA_ACCOUNT, region: MA_REGION, symbol: () => maSymbol || MA_SYMBOLS[0], closed: marketClosedAt, holiday: (t) => holidayAt(t)?.name, scrub });
+  void swingFeed(candles, marketClosedAt, privateSend);
   let fails = 0;
   let quiet = 0;
   let dayFired = 0;
@@ -2779,6 +2782,7 @@ async function main() {
       if (fails === 3) await notify("⚠ Bot can't fetch data (3 failures in a row). Check the Twelve Data key/limits.", false);
       continue;
     }
+    void swingFeed(candles, marketClosedAt, privateSend);
     last5Close = candles[candles.length - 1].c;
     last5Trend = ema(candles, EMA_PERIOD);
     const manual = activeManual();
